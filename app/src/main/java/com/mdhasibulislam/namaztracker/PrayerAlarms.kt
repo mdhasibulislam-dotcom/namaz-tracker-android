@@ -17,6 +17,12 @@ import kotlin.math.*
 /** Prayer times calculated from location (solar position). Works offline.
  *  Fajr 18°, Isha 17°, Asr Hanafi (shadow factor 2). */
 object PrayerTimes {
+    var lastSunrise: Double = 6.5
+    fun sunriseTime(date: LocalDate, lat: Double, lng: Double): LocalTime {
+        forDate(date, lat, lng)
+        val mins = (fixHour(lastSunrise) * 60).roundToInt()
+        return LocalTime.of((mins / 60) % 24, mins % 60)
+    }
     fun forDate(date: LocalDate, lat: Double, lng: Double): List<LocalTime> {
         val tz = ZoneId.systemDefault().rules.getOffset(LocalDateTime.of(date, LocalTime.NOON)).totalSeconds / 3600.0
         val d = julian(date) - 2451545.0
@@ -40,6 +46,7 @@ object PrayerTimes {
         val asr = noon + hourAngle(-asrAngle)
         val maghrib = noon + hourAngle(0.833)
         val isha = noon + hourAngle(17.0)
+        lastSunrise = sunrise
         return listOf(fajr, dhuhr, asr, maghrib, isha).map { h ->
             val mins = (fixHour(h) * 60).roundToInt()
             LocalTime.of((mins / 60) % 24, mins % 60)

@@ -316,7 +316,13 @@ fun TodayScreen(store: Store, weather: Weather?) {
                         Spacer(Modifier.width(12.dp))
                         Text(w.name, color = TextMain, fontSize = 15.sp)
                         Spacer(Modifier.weight(1f))
-                        Text(formatTime(times[i]), color = Muted, fontSize = 13.sp)
+                        Column(horizontalAlignment = Alignment.End) {
+                            Text(formatTime(times[i]), color = TextMain, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                            val endTime = if (i == 0) PrayerTimes.sunriseTime(today, lat, lng)
+                                else if (i < 4) times[i + 1]
+                                else times[0]
+                            Text("ends " + formatTime(endTime), color = Muted, fontSize = 10.sp)
+                        }
                         Spacer(Modifier.width(14.dp))
                         Box(
                             Modifier.size(25.dp).clip(CircleShape)
