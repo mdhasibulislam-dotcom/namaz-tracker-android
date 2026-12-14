@@ -97,7 +97,7 @@ fun NamazApp() {
         Surface(Modifier.fillMaxSize(), color = Bg) {
           Box(Modifier.fillMaxSize()) {
             SkyBackground()
-            Column(Modifier.fillMaxSize()) {
+            Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
                 Box(Modifier.weight(1f)) {
                     when (tab) {
                         0 -> TodayScreen(store)
