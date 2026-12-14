@@ -8,19 +8,69 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import androidx.core.app.NotificationCompat
+import java.time.LocalDate
 import java.time.LocalDateTime
+import java.time.LocalTime
 import java.time.ZoneId
+import kotlin.math.*
 
-/** Offline local notifications: alarms are scheduled on-device, no internet needed. */
+/** Prayer times calculated from location (solar position). Works offline.
+ *  Fajr 18°, Isha 17°, Asr Hanafi (shadow factor 2). */
+object PrayerTimes {
+    fun forDate(date: LocalDate, lat: Double, lng: Double): List<LocalTime> {
+        val tz = ZoneId.systemDefault().rules.getOffset(LocalDateTime.of(date, LocalTime.NOON)).totalSeconds / 3600.0
+        val d = julian(date) - 2451545.0
+        val g = fixAngle(357.529 + 0.98560028 * d)
+        val q = fixAngle(280.459 + 0.98564736 * d)
+        val l = fixAngle(q + 1.915 * sin(rad(g)) + 0.020 * sin(rad(2 * g)))
+        val e = 23.439 - 0.00000036 * d
+        val ra = fixHour(atan2(cos(rad(e)) * sin(rad(l)), cos(rad(l))) * 180 / PI / 15)
+        val decl = asin(sin(rad(e)) * sin(rad(l))) * 180 / PI
+        val eqt = q / 15 - ra
+        val noon = fixHour(12 + tz - lng / 15 - eqt)
+        fun hourAngle(angle: Double): Double {
+            val cosH = (-sin(rad(angle)) - sin(rad(decl)) * sin(rad(lat))) /
+                (cos(rad(decl)) * cos(rad(lat)))
+            return acos(cosH.coerceIn(-1.0, 1.0)) * 180 / PI / 15
+        }
+        val fajr = noon - hourAngle(18.0)
+        val sunrise = noon - hourAngle(0.833)
+        val dhuhr = noon + 2.0 / 60
+        val asrAngle = atan(1.0 / (2.0 + tan(rad(abs(lat - decl))))) * 180 / PI
+        val asr = noon + hourAngle(-asrAngle)
+        val maghrib = noon + hourAngle(0.833)
+        val isha = noon + hourAngle(17.0)
+        return listOf(fajr, dhuhr, asr, maghrib, isha).map { h ->
+            val mins = (fixHour(h) * 60).roundToInt()
+            LocalTime.of((mins / 60) % 24, mins % 60)
+        }
+    }
+    private fun julian(date: LocalDate): Double {
+        var y = date.year; var m = date.monthValue
+        if (m <= 2) { y -= 1; m += 12 }
+        val a = y / 100; val b = 2 - a + a / 4
+        return (365.25 * (y + 4716)).toInt() + (30.6001 * (m + 1)).toInt() + date.dayOfMonth + b - 1524.5
+    }
+    private fun rad(d: Double) = d * PI / 180
+    private fun fixAngle(a: Double) = a - 360 * floor(a / 360)
+    private fun fixHour(a: Double) = a - 24 * floor(a / 24)
+}
+
+/** Offline local notifications with Done / Skip actions. Done auto-ticks in the app. */
 object PrayerAlarms {
     fun scheduleAll(context: Context) {
+        val store = Store(context)
+        val (lat, lng) = store.location()
         val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
         val now = LocalDateTime.now()
+        val todayTimes = PrayerTimes.forDate(now.toLocalDate(), lat, lng)
+        val tomorrowTimes = PrayerTimes.forDate(now.toLocalDate().plusDays(1), lat, lng)
         WAQTS.forEachIndexed { i, w ->
-            var next = now.toLocalDate().atTime(w.hour, w.minute)
-            if (!next.isAfter(now)) next = next.plusDays(1)
+            var next = LocalDateTime.of(now.toLocalDate(), todayTimes[i])
+            if (!next.isAfter(now)) next = LocalDateTime.of(now.toLocalDate().plusDays(1), tomorrowTimes[i])
             val intent = Intent(context, PrayerAlarmReceiver::class.java)
-                .putExtra("waqt", w.name)
+                .putExtra("key", w.key).putExtra("name", w.name)
+                .putExtra("time", formatTime(next.toLocalTime()))
             val pending = PendingIntent.getBroadcast(
                 context, 100 + i, intent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
@@ -35,26 +85,58 @@ object PrayerAlarms {
     }
 }
 
+fun formatTime(t: LocalTime): String {
+    val h = if (t.hour % 12 == 0) 12 else t.hour % 12
+    val ampm = if (t.hour < 12) "AM" else "PM"
+    return String.format("%d:%02d %s", h, t.minute, ampm)
+}
+
 class PrayerAlarmReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        val waqt = intent.getStringExtra("waqt") ?: "নামাজ"
+        val key = intent.getStringExtra("key") ?: return
+        val name = intent.getStringExtra("name") ?: "Prayer"
+        val time = intent.getStringExtra("time") ?: ""
         val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         manager.createNotificationChannel(
-            NotificationChannel("prayer", "নামাজের সময়", NotificationManager.IMPORTANCE_HIGH)
+            NotificationChannel("prayer", "Prayer times", NotificationManager.IMPORTANCE_HIGH)
         )
         val openApp = PendingIntent.getActivity(
             context, 0, Intent(context, MainActivity::class.java),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
+        fun action(actionName: String, code: Int): PendingIntent {
+            val i = Intent(context, NotificationActionReceiver::class.java)
+                .setAction(actionName).putExtra("key", key)
+            return PendingIntent.getBroadcast(
+                context, code, i,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+        }
         val notification = NotificationCompat.Builder(context, "prayer")
-            .setSmallIcon(android.R.drawable.ic_dialog_info)
-            .setContentTitle("$waqt-এর সময় হয়েছে")
-            .setContentText("নামাজ পড়ে app-এ tick দিয়ে দাও")
+            .setSmallIcon(R.drawable.ic_launcher)
+            .setContentTitle("$name time")
+            .setContentText("It's $time — time for $name prayer")
             .setContentIntent(openApp)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_ALARM)
+            .addAction(0, "✓ Done", action("ACTION_DONE", 200 + key.hashCode()))
+            .addAction(0, "Skip", action("ACTION_SKIP", 300 + key.hashCode()))
             .setAutoCancel(true)
             .build()
-        manager.notify(waqt.hashCode(), notification)
-        PrayerAlarms.scheduleAll(context) // schedule tomorrow's alarms
+        manager.notify(key.hashCode(), notification)
+        PrayerAlarms.scheduleAll(context)
+    }
+}
+
+class NotificationActionReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        val key = intent.getStringExtra("key") ?: return
+        if (intent.action == "ACTION_DONE") {
+            // Auto-fill: tick this waqt in the app data
+            Store(context).setDone(LocalDate.now(), key, true)
+        }
+        val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        manager.cancel(key.hashCode())
     }
 }
 
