@@ -35,6 +35,8 @@ import androidx.compose.ui.unit.sp
 import androidx.core.app.ActivityCompat
 import java.net.URL
 import java.time.LocalDate
+import java.time.LocalDateTime
+import java.time.YearMonth
 import java.time.LocalTime
 import java.time.format.DateTimeFormatter
 import kotlin.concurrent.thread
@@ -80,6 +82,24 @@ class Store(context: Context) {
     fun qazaOf(key: String) = prefs.getInt("qaza-$key", 0)
     fun setQazaOf(key: String, v: Int) =
         prefs.edit().putInt("qaza-$key", v.coerceAtLeast(0)).apply()
+    fun isMadeUp(date: LocalDate, key: String) = prefs.getBoolean("madeup-$date-$key", false)
+    fun setMadeUp(date: LocalDate, key: String, v: Boolean) =
+        prefs.edit().putBoolean("madeup-$date-$key", v).apply()
+    fun trackingStart(): Long {
+        var t = prefs.getLong("trackingStart", 0L)
+        if (t == 0L) { t = System.currentTimeMillis(); prefs.edit().putLong("trackingStart", t).apply() }
+        return t
+    }
+    fun cachedAyat(): List<String>? {
+        val a = prefs.getString("ayatAr", null) ?: return null
+        val e = prefs.getString("ayatEn", null) ?: return null
+        val b = prefs.getString("ayatBn", null) ?: return null
+        val r = prefs.getString("ayatRef", "") ?: ""
+        return listOf(a, e, b, r)
+    }
+    fun saveAyat(parts: List<String>) = prefs.edit()
+        .putString("ayatAr", parts[0]).putString("ayatEn", parts[1])
+        .putString("ayatBn", parts[2]).putString("ayatRef", parts[3]).apply()
     fun location(): Pair<Double, Double> =
         prefs.getFloat("lat", 24.63f).toDouble() to prefs.getFloat("lng", 88.82f).toDouble()
     fun saveLocation(lat: Double, lng: Double) =
@@ -208,6 +228,85 @@ fun NavIcon(index: Int, tab: Int, onClick: () -> Unit) {
     }
 }
 
+
+/** End time of each waqt: Fajr ends at sunrise, others at next waqt, Isha at next Fajr. */
+fun waqtEnds(date: LocalDate, lat: Double, lng: Double, times: List<LocalTime>): List<LocalDateTime> {
+    val sunrise = PrayerTimes.sunriseTime(date, lat, lng)
+    val nextFajr = PrayerTimes.forDate(date.plusDays(1), lat, lng)[0]
+    return listOf(
+        LocalDateTime.of(date, sunrise),
+        LocalDateTime.of(date, times[1]),
+        LocalDateTime.of(date, times[2]),
+        LocalDateTime.of(date, times[3]),
+        LocalDateTime.of(date.plusDays(1), nextFajr)
+    )
+}
+
+data class Missed(val date: LocalDate, val waqt: Waqt, val start: LocalTime)
+
+/** Prayers whose time has passed without Done, from tracking start onwards. */
+fun missedInMonth(store: Store, month: YearMonth): List<Missed> {
+    val (lat, lng) = store.location()
+    val now = LocalDateTime.now()
+    val startMs = store.trackingStart()
+    val result = mutableListOf<Missed>()
+    var date = month.atDay(1)
+    val last = month.atEndOfMonth()
+    while (!date.isAfter(last) && !date.isAfter(now.toLocalDate())) {
+        val times = PrayerTimes.forDate(date, lat, lng)
+        val ends = waqtEnds(date, lat, lng, times)
+        WAQTS.forEachIndexed { i, w ->
+            val endMs = ends[i].atZone(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli()
+            if (ends[i].isBefore(now) && endMs > startMs && !store.isDone(date, w.key)) {
+                result.add(Missed(date, w, times[i]))
+            }
+        }
+        date = date.plusDays(1)
+    }
+    return result.sortedByDescending { it.date }
+}
+
+data class MonthStats(val done: Int, val missed: Int, val madeUp: Int, val percent: Int)
+
+fun monthStats(store: Store, month: YearMonth): MonthStats {
+    val missedList = missedInMonth(store, month)
+    val madeUp = missedList.count { store.isMadeUp(it.date, it.waqt.key) }
+    var done = 0
+    var date = month.atDay(1)
+    val last = minOf(month.atEndOfMonth(), LocalDate.now())
+    while (!date.isAfter(last)) { done += store.countOn(date); date = date.plusDays(1) }
+    val total = done + missedList.size
+    return MonthStats(done, missedList.size, madeUp, if (total == 0) 0 else done * 100 / total)
+}
+
+val AYAT_REFS = listOf(
+    "94:5" to "Surah Ash-Sharh · 94:5", "94:6" to "Surah Ash-Sharh · 94:6",
+    "2:286" to "Surah Al-Baqarah · 2:286", "65:3" to "Surah At-Talaq · 65:3",
+    "3:139" to "Surah Aal-e-Imran · 3:139", "13:28" to "Surah Ar-Ra'd · 13:28",
+    "2:152" to "Surah Al-Baqarah · 2:152", "40:60" to "Surah Ghafir · 40:60",
+    "14:7" to "Surah Ibrahim · 14:7", "29:69" to "Surah Al-Ankabut · 29:69",
+    "20:114" to "Surah Ta-Ha · 20:114", "2:45" to "Surah Al-Baqarah · 2:45",
+    "3:160" to "Surah Aal-e-Imran · 3:160", "8:46" to "Surah Al-Anfal · 8:46",
+    "39:53" to "Surah Az-Zumar · 39:53", "2:186" to "Surah Al-Baqarah · 2:186",
+    "4:103" to "Surah An-Nisa · 4:103", "11:115" to "Surah Hud · 11:115",
+    "16:97" to "Surah An-Nahl · 16:97", "57:4" to "Surah Al-Hadid · 57:4"
+)
+
+fun unescapeJson(t: String): String {
+    val sb = StringBuilder()
+    var i = 0
+    while (i < t.length) {
+        if (t[i] == '\\' && i + 1 < t.length) {
+            when (t[i + 1]) {
+                'u' -> { sb.append(t.substring(i + 2, i + 6).toInt(16).toChar()); i += 6 }
+                'n' -> { sb.append('\n'); i += 2 }
+                else -> { sb.append(t[i + 1]); i += 2 }
+            }
+        } else { sb.append(t[i]); i++ }
+    }
+    return sb.toString()
+}
+
 @Composable
 fun TodayScreen(store: Store, weather: Weather?) {
     val today = LocalDate.now()
@@ -217,6 +316,8 @@ fun TodayScreen(store: Store, weather: Weather?) {
     val (lat, lng) = store.location()
     val times = remember(today, lat, lng) { PrayerTimes.forDate(today, lat, lng) }
     val currentIdx = times.indexOfLast { it <= now }
+    val ends = remember(today, lat, lng) { waqtEnds(today, lat, lng, times) }
+    fun locked(i: Int) = LocalDateTime.now().isAfter(ends[i])
 
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
         // Sky + city header
@@ -270,7 +371,7 @@ fun TodayScreen(store: Store, weather: Weather?) {
                         Modifier.offset(x = x, y = y).size(50.dp).clip(CircleShape)
                             .background(if (done) Green else if (i == currentIdx) Color(0xFF1C4032) else Card)
                             .then(if (i == currentIdx && !done) Modifier.border(2.dp, Gold, CircleShape) else Modifier)
-                            .clickable { store.setDone(today, w.key, !done); refresh++ },
+                            .clickable(enabled = done || !locked(i)) { store.setDone(today, w.key, !done); refresh++ },
                         contentAlignment = Alignment.Center
                     ) {
                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -285,7 +386,7 @@ fun TodayScreen(store: Store, weather: Weather?) {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 StatCard("${store.streak()} days", "streak", Gold, Modifier.weight(1f))
                 StatCard("${store.monthPercent()}%", "this month", TextMain, Modifier.weight(1f))
-                StatCard("${WAQTS.sumOf { store.qazaOf(it.key) }}", "qaza left", TextMain, Modifier.weight(1f))
+                StatCard("${remember(refresh) { missedInMonth(store, YearMonth.now()).count { !store.isMadeUp(it.date, it.waqt.key) } }}", "qaza left", TextMain, Modifier.weight(1f))
             }
             Spacer(Modifier.height(12.dp))
             val nextIdx = times.indexOfFirst { it > now }
@@ -304,36 +405,62 @@ fun TodayScreen(store: Store, weather: Weather?) {
                 Text(formatTime(times[next]), color = Gold, fontSize = 20.sp, fontWeight = FontWeight.ExtraBold)
             }
             Spacer(Modifier.height(12.dp))
-            Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Card).padding(horizontal = 16.dp, vertical = 6.dp)) {
-                WAQTS.forEachIndexed { i, w ->
-                    val done = store.isDone(today, w.key)
-                    Row(
-                        Modifier.fillMaxWidth().clickable { store.setDone(today, w.key, !done); refresh++ }
-                            .padding(vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        WaqtIcon(w.key, Modifier.size(23.dp))
-                        Spacer(Modifier.width(12.dp))
-                        Text(w.name, color = TextMain, fontSize = 15.sp)
-                        Spacer(Modifier.weight(1f))
-                        Column(horizontalAlignment = Alignment.End) {
-                            Text(formatTime(times[i]), color = TextMain, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                            val endTime = if (i == 0) PrayerTimes.sunriseTime(today, lat, lng)
-                                else if (i < 4) times[i + 1]
-                                else times[0]
-                            Text("ends " + formatTime(endTime), color = Muted, fontSize = 10.sp)
+            WAQTS.forEachIndexed { i, w ->
+                val done = store.isDone(today, w.key)
+                val isNow = i == currentIdx && !locked(i)
+                val missed = !done && locked(i)
+                Row(
+                    Modifier.fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(if (isNow) Color(0xFF1D4032) else Card)
+                        .then(
+                            when {
+                                isNow -> Modifier.border(1.dp, Gold, RoundedCornerShape(14.dp))
+                                done -> Modifier.border(0.dp, Color.Transparent)
+                                else -> Modifier
+                            }
+                        )
+                        .clickable(enabled = done || !locked(i)) { store.setDone(today, w.key, !done); refresh++ }
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (done) Box(Modifier.width(4.dp).height(34.dp).clip(RoundedCornerShape(2.dp)).background(Green))
+                    else Spacer(Modifier.width(4.dp))
+                    Spacer(Modifier.width(10.dp))
+                    WaqtIcon(w.key, Modifier.size(23.dp))
+                    Spacer(Modifier.width(11.dp))
+                    Column(Modifier.weight(1f)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(w.name, color = TextMain, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                            if (isNow) {
+                                Spacer(Modifier.width(7.dp))
+                                Text("NOW", color = Gold, fontSize = 10.sp, fontWeight = FontWeight.ExtraBold)
+                            }
                         }
-                        Spacer(Modifier.width(14.dp))
-                        Box(
-                            Modifier.size(25.dp).clip(CircleShape)
-                                .background(if (done) Green else Color(0xFF1F4D3A)),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            if (done) Text("✓", color = Bg, fontSize = 13.sp, fontWeight = FontWeight.Bold)
-                        }
+                        Text(
+                            formatTime(times[i]) + " \u2192 " + formatTime(ends[i].toLocalTime()),
+                            color = Muted, fontSize = 11.sp
+                        )
                     }
-                    if (i < WAQTS.lastIndex) Box(Modifier.fillMaxWidth().height(1.dp).background(Color(0xFF1F4D3A)))
+                    when {
+                        done -> Box(
+                            Modifier.clip(RoundedCornerShape(999.dp)).background(Green)
+                                .padding(horizontal = 11.dp, vertical = 5.dp)
+                        ) { Text("\u2713 Done", color = Bg, fontSize = 11.sp, fontWeight = FontWeight.ExtraBold) }
+                        missed -> Box(
+                            Modifier.clip(RoundedCornerShape(999.dp))
+                                .border(1.dp, Color(0xFFE06C5B), RoundedCornerShape(999.dp))
+                                .padding(horizontal = 11.dp, vertical = 5.dp)
+                        ) { Text("Missed", color = Color(0xFFE06C5B), fontSize = 11.sp, fontWeight = FontWeight.Bold) }
+                        isNow -> Box(
+                            Modifier.clip(RoundedCornerShape(999.dp))
+                                .border(1.5.dp, Green, RoundedCornerShape(999.dp))
+                                .padding(horizontal = 11.dp, vertical = 5.dp)
+                        ) { Text("Mark done", color = Green, fontSize = 11.sp, fontWeight = FontWeight.ExtraBold) }
+                        else -> Text(formatTime(times[i]), color = Muted, fontSize = 12.sp)
+                    }
                 }
+                Spacer(Modifier.height(8.dp))
             }
             Spacer(Modifier.height(96.dp))
         }
@@ -355,11 +482,55 @@ fun StatCard(value: String, label: String, color: Color, modifier: Modifier = Mo
 fun CalendarScreen(store: Store) {
     val today = LocalDate.now()
     var refresh by remember { mutableIntStateOf(0) }
+    var month by remember { mutableStateOf(YearMonth.now()) }
+    var selected by remember { mutableStateOf(today) }
+    var ayat by remember {
+        mutableStateOf(
+            store.cachedAyat() ?: listOf(
+                "فَإِنَّ مَعَ الْعُسْرِ يُسْرًا",
+                "So, surely with hardship comes ease.",
+                "নিশ্চয়ই কষ্টের সাথে স্বস্তি রয়েছে।",
+                "Surah Ash-Sharh · 94:5"
+            )
+        )
+    }
+    LaunchedEffect(Unit) {
+        // Online: fetch today's ayat and cache it. Offline: old loaded ayat stays.
+        thread {
+            try {
+                val (ref, name) = AYAT_REFS[today.dayOfYear % AYAT_REFS.size]
+                val json = URL(
+                    "https://api.alquran.cloud/v1/ayah/$ref/editions/quran-uthmani,en.asad,bn.bengali"
+                ).readText()
+                val texts = Regex("\"text\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)\"")
+                    .findAll(json).map { unescapeJson(it.groupValues[1]) }.toList()
+                if (texts.size >= 3) {
+                    val parts = listOf(texts[0], texts[1], texts[2], name)
+                    store.saveAyat(parts)
+                    ayat = parts
+                }
+            } catch (e: Exception) { /* offline: keep old loaded ayat */ }
+        }
+    }
+    val stats = remember(refresh, month) { monthStats(store, month) }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp)) {
         Spacer(Modifier.height(14.dp))
-        Text(today.format(DateTimeFormatter.ofPattern("MMMM yyyy")), color = Muted, fontSize = 12.sp)
-        Text("Calendar", color = TextMain, fontSize = 23.sp, fontWeight = FontWeight.Bold)
-        Spacer(Modifier.height(18.dp))
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text(month.format(DateTimeFormatter.ofPattern("MMMM yyyy")), color = Muted, fontSize = 12.sp)
+                Text("Calendar", color = TextMain, fontSize = 23.sp, fontWeight = FontWeight.Bold)
+            }
+            MonthNavButton("‹") { month = month.minusMonths(1) }
+            Spacer(Modifier.width(6.dp))
+            MonthNavButton("›") { if (month < YearMonth.now()) month = month.plusMonths(1) }
+        }
+        Spacer(Modifier.height(14.dp))
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            StatCard("${store.streak()}", "day streak", Gold, Modifier.weight(1f))
+            StatCard("${stats.percent}%", "this month", TextMain, Modifier.weight(1f))
+            StatCard("${stats.done}/${stats.done + stats.missed}", "prayers", TextMain, Modifier.weight(1f))
+        }
+        Spacer(Modifier.height(16.dp))
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             listOf("S", "M", "T", "W", "T", "F", "S").forEach {
                 Box(Modifier.size(40.dp), contentAlignment = Alignment.Center) {
@@ -368,8 +539,8 @@ fun CalendarScreen(store: Store) {
             }
         }
         Spacer(Modifier.height(6.dp))
-        val firstDow = today.withDayOfMonth(1).dayOfWeek.value % 7
-        val days = today.lengthOfMonth()
+        val firstDow = month.atDay(1).dayOfWeek.value % 7
+        val days = month.lengthOfMonth()
         val cells = firstDow + days
         for (rowStart in 0 until cells step 7) {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
@@ -378,27 +549,31 @@ fun CalendarScreen(store: Store) {
                     if (d < 1 || d > days) {
                         Spacer(Modifier.size(40.dp))
                     } else {
-                        val date = today.withDayOfMonth(d)
-                        val count = remember(refresh, d) { store.countOn(date) }
+                        val date = month.atDay(d)
+                        val count = remember(refresh, date) { store.countOn(date) }
                         val bg = when {
                             date.isAfter(today) -> Color(0xFF142A21)
                             count == 5 -> Green
                             count > 0 -> Gold
+                            date == today -> Card
                             else -> Color(0xFF5A2E2E)
                         }
                         Box(
-                            Modifier.size(40.dp).clip(CircleShape).background(bg)
-                                .then(if (date == today) Modifier.border(2.dp, Green, CircleShape) else Modifier)
-                                .clickable(enabled = !date.isAfter(today)) {
-                                    val target = count < 5
-                                    WAQTS.forEach { store.setDone(date, it.key, target) }
-                                    refresh++
-                                },
+                            Modifier.size(40.dp).clip(RoundedCornerShape(12.dp)).background(bg)
+                                .then(
+                                    when {
+                                        date == today -> Modifier.border(2.dp, Green, RoundedCornerShape(12.dp))
+                                        date == selected -> Modifier.border(1.5.dp, Gold, RoundedCornerShape(12.dp))
+                                        else -> Modifier
+                                    }
+                                )
+                                .clickable(enabled = !date.isAfter(today)) { selected = date },
                             contentAlignment = Alignment.Center
                         ) {
                             Text(
                                 "$d",
-                                color = if (count == 5 || (count > 0 && !date.isAfter(today))) Bg else TextMain,
+                                color = if (!date.isAfter(today) && count > 0) Bg
+                                    else if (date.isAfter(today)) Color(0xFF5A7A6A) else TextMain,
                                 fontSize = 12.sp,
                                 fontWeight = if (date == today) FontWeight.ExtraBold else FontWeight.Normal
                             )
@@ -406,65 +581,213 @@ fun CalendarScreen(store: Store) {
                     }
                 }
             }
-            Spacer(Modifier.height(9.dp))
+            Spacer(Modifier.height(8.dp))
         }
-        Spacer(Modifier.height(10.dp))
-        Text("Green = all 5 done · Gold = some done · Red = missed", color = Muted, fontSize = 11.sp)
-        Text("Tap a day to fill or clear it.", color = Muted, fontSize = 11.sp)
-        Spacer(Modifier.height(16.dp))
-        Row(
-            Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(Card).padding(16.dp),
-            horizontalArrangement = Arrangement.SpaceBetween
+        Spacer(Modifier.height(8.dp))
+        // Selected day detail
+        val (lat, lng) = store.location()
+        val selTimes = remember(selected, lat, lng) { PrayerTimes.forDate(selected, lat, lng) }
+        val selEnds = remember(selected, lat, lng) { waqtEnds(selected, lat, lng, selTimes) }
+        Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Card).padding(16.dp)) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    selected.format(DateTimeFormatter.ofPattern("EEEE, d MMMM")),
+                    color = TextMain, fontSize = 14.sp, fontWeight = FontWeight.Bold,
+                    modifier = Modifier.weight(1f)
+                )
+                Text("${store.countOn(selected)}/5", color = Gold, fontWeight = FontWeight.ExtraBold)
+            }
+            Spacer(Modifier.height(12.dp))
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                WAQTS.forEachIndexed { i, w ->
+                    val done = store.isDone(selected, w.key)
+                    val lockedDay = LocalDateTime.now().isAfter(selEnds[i])
+                    Column(
+                        Modifier.weight(1f).clip(RoundedCornerShape(10.dp))
+                            .background(if (done) Green else Bg)
+                            .then(if (!done && !lockedDay) Modifier.border(1.dp, Gold, RoundedCornerShape(10.dp)) else Modifier)
+                            .clickable(enabled = done || !lockedDay) {
+                                store.setDone(selected, w.key, !done); refresh++
+                            }
+                            .padding(vertical = 8.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        if (done) Text("✓", color = Bg, fontSize = 13.sp, fontWeight = FontWeight.ExtraBold)
+                        else WaqtIcon(w.key, Modifier.size(16.dp))
+                        Text(w.name, color = if (done) Bg else Muted, fontSize = 10.sp)
+                    }
+                }
+            }
+            Spacer(Modifier.height(10.dp))
+            Text("Tap a waqt to change · tap a day above to see it here", color = Muted, fontSize = 11.sp)
+        }
+        Spacer(Modifier.height(14.dp))
+        // Ayat of the day
+        Column(
+            Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp))
+                .background(androidx.compose.ui.graphics.Brush.linearGradient(
+                    listOf(Color(0xFF1D3A6E), Color(0xFF123528))))
+                .border(1.dp, Gold.copy(alpha = 0.3f), RoundedCornerShape(18.dp))
+                .padding(20.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            Text("This month", color = Muted, fontSize = 13.sp)
-            Text("${store.monthPercent()}%", color = TextMain, fontWeight = FontWeight.ExtraBold)
+            Text("✦ AYAT OF THE DAY ✦", color = Gold, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+            Spacer(Modifier.height(10.dp))
+            Text(ayat[0], color = TextMain, fontSize = 22.sp, lineHeight = 40.sp)
+            Spacer(Modifier.height(8.dp))
+            Box(Modifier.width(44.dp).height(2.dp).clip(RoundedCornerShape(2.dp)).background(Gold))
+            Spacer(Modifier.height(10.dp))
+            Text("\"" + ayat[1] + "\"", color = Color(0xFFD8ECDF), fontSize = 12.sp, lineHeight = 19.sp)
+            Spacer(Modifier.height(4.dp))
+            Text("\"" + ayat[2] + "\"", color = TextMain, fontSize = 13.sp, lineHeight = 21.sp)
+            Spacer(Modifier.height(12.dp))
+            Box(
+                Modifier.clip(RoundedCornerShape(999.dp)).background(Gold.copy(alpha = 0.16f))
+                    .padding(horizontal = 13.dp, vertical = 5.dp)
+            ) { Text(ayat[3], color = Gold, fontSize = 11.sp, fontWeight = FontWeight.Bold) }
         }
         Spacer(Modifier.height(96.dp))
     }
 }
 
 @Composable
+fun MonthNavButton(label: String, onClick: () -> Unit) {
+    Box(
+        Modifier.size(32.dp).clip(CircleShape).background(Card).clickable { onClick() },
+        contentAlignment = Alignment.Center
+    ) { Text(label, color = TextMain, fontSize = 16.sp) }
+}
+
+@Composable
 fun QazaScreen(store: Store) {
     var refresh by remember { mutableIntStateOf(0) }
-    val total = remember(refresh) { WAQTS.sumOf { store.qazaOf(it.key) } }
-    Column(
-        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp),
-        horizontalAlignment = Alignment.CenterHorizontally
-    ) {
+    var month by remember { mutableStateOf(YearMonth.now()) }
+    val missedList = remember(refresh, month) { missedInMonth(store, month) }
+    val stats = remember(refresh, month) { monthStats(store, month) }
+    val prevStats = remember(refresh, month) { monthStats(store, month.minusMonths(1)) }
+    val pending = missedList.count { !store.isMadeUp(it.date, it.waqt.key) }
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp)) {
         Spacer(Modifier.height(14.dp))
-        Column(Modifier.fillMaxWidth()) {
-            Text("Missed prayers", color = Muted, fontSize = 12.sp)
-            Text("Qaza", color = TextMain, fontSize = 23.sp, fontWeight = FontWeight.Bold)
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("Monthly missed record", color = Muted, fontSize = 12.sp)
+                Text("Qaza", color = TextMain, fontSize = 23.sp, fontWeight = FontWeight.Bold)
+            }
+            MonthNavButton("‹") { month = month.minusMonths(1) }
+            Spacer(Modifier.width(6.dp))
+            Text(month.format(DateTimeFormatter.ofPattern("MMM yyyy")), color = TextMain,
+                fontSize = 13.sp, fontWeight = FontWeight.Bold)
+            Spacer(Modifier.width(6.dp))
+            MonthNavButton("›") { if (month < YearMonth.now()) month = month.plusMonths(1) }
         }
-        Spacer(Modifier.height(26.dp))
-        Text("$total", color = Gold, fontSize = 58.sp, fontWeight = FontWeight.ExtraBold)
-        Text("prayers left to make up", color = Muted, fontSize = 12.sp)
-        Spacer(Modifier.height(24.dp))
-        Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Card).padding(horizontal = 16.dp, vertical = 6.dp)) {
-            WAQTS.forEachIndexed { i, w ->
-                val count = store.qazaOf(w.key)
-                Row(
-                    Modifier.fillMaxWidth().padding(vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically
+        Spacer(Modifier.height(14.dp))
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            WAQTS.forEach { w ->
+                val count = missedList.count { it.waqt.key == w.key }
+                Column(
+                    Modifier.weight(1f).clip(RoundedCornerShape(12.dp)).background(Card)
+                        .padding(vertical = 10.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
                 ) {
-                    WaqtIcon(w.key, Modifier.size(23.dp))
-                    Spacer(Modifier.width(12.dp))
-                    Text(w.name, color = TextMain, fontSize = 15.sp)
-                    Spacer(Modifier.weight(1f))
+                    WaqtIcon(w.key, Modifier.size(17.dp))
+                    Text("$count", color = if (count > 0) Gold else TextMain,
+                        fontSize = 15.sp, fontWeight = FontWeight.ExtraBold)
+                    Text(w.name, color = Muted, fontSize = 9.sp)
+                }
+            }
+        }
+        Spacer(Modifier.height(10.dp))
+        val mostMissed = WAQTS.maxByOrNull { w -> missedList.count { it.waqt.key == w.key } }
+        Text(
+            "This month: ${missedList.size} missed · $pending pending" +
+                (if (missedList.isNotEmpty() && mostMissed != null) " · most missed: ${mostMissed.name}" else ""),
+            color = Muted, fontSize = 12.sp,
+            modifier = Modifier.align(Alignment.CenterHorizontally)
+        )
+        Spacer(Modifier.height(16.dp))
+        Text("Missed this month", color = TextMain, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+        Spacer(Modifier.height(9.dp))
+        if (missedList.isEmpty()) {
+            Column(
+                Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(Card).padding(18.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Text("Alhamdulillah", color = Gold, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                Text("No missed prayers this month.", color = Muted, fontSize = 12.sp)
+            }
+        }
+        missedList.forEach { m ->
+            val madeUp = store.isMadeUp(m.date, m.waqt.key)
+            Row(
+                Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(Card)
+                    .padding(horizontal = 13.dp, vertical = 11.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                WaqtIcon(m.waqt.key, Modifier.size(20.dp))
+                Spacer(Modifier.width(10.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(m.waqt.name, color = TextMain, fontSize = 13.sp, fontWeight = FontWeight.Bold)
                     Text(
-                        "−", color = Muted, fontSize = 20.sp,
-                        modifier = Modifier.clickable {
-                            if (count > 0) { store.setQazaOf(w.key, count - 1); refresh++ }
-                        }.padding(horizontal = 10.dp)
-                    )
-                    Text("$count", color = TextMain, fontWeight = FontWeight.Bold, fontSize = 15.sp)
-                    Text(
-                        "+", color = Green, fontSize = 20.sp,
-                        modifier = Modifier.clickable { store.setQazaOf(w.key, count + 1); refresh++ }
-                            .padding(horizontal = 10.dp)
+                        m.date.format(DateTimeFormatter.ofPattern("EEE d MMM")) + " · " + formatTime(m.start),
+                        color = Muted, fontSize = 11.sp
                     )
                 }
-                if (i < WAQTS.lastIndex) Box(Modifier.fillMaxWidth().height(1.dp).background(Color(0xFF1F4D3A)))
+                Box(
+                    Modifier.clip(RoundedCornerShape(999.dp))
+                        .then(if (madeUp) Modifier.background(Green)
+                              else Modifier.border(1.dp, Gold, RoundedCornerShape(999.dp)))
+                        .clickable { store.setMadeUp(m.date, m.waqt.key, !madeUp); refresh++ }
+                        .padding(horizontal = 11.dp, vertical = 5.dp)
+                ) {
+                    Text(
+                        if (madeUp) "✓ made up" else "pending",
+                        color = if (madeUp) Bg else Gold,
+                        fontSize = 11.sp, fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+            Spacer(Modifier.height(7.dp))
+        }
+        Spacer(Modifier.height(12.dp))
+        // Monthly report
+        Column(
+            Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp))
+                .background(androidx.compose.ui.graphics.Brush.linearGradient(
+                    listOf(Card, Color(0xFF10281E))))
+                .border(1.dp, Gold.copy(alpha = 0.35f), RoundedCornerShape(18.dp))
+                .padding(20.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Text("MONTHLY REPORT", color = Gold, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+            Spacer(Modifier.height(5.dp))
+            Text(month.format(DateTimeFormatter.ofPattern("MMMM yyyy")),
+                color = TextMain, fontSize = 19.sp, fontWeight = FontWeight.ExtraBold)
+            Spacer(Modifier.height(12.dp))
+            Text("${stats.percent}%", color = Green, fontSize = 38.sp, fontWeight = FontWeight.ExtraBold)
+            Text("prayers on time", color = Muted, fontSize = 11.sp)
+            Spacer(Modifier.height(14.dp))
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                StatCard("${stats.done}", "prayed", Green, Modifier.weight(1f))
+                StatCard("${stats.missed}", "missed", Gold, Modifier.weight(1f))
+                StatCard("${stats.madeUp}", "made up", TextMain, Modifier.weight(1f))
+                StatCard("${store.streak()}", "best streak", TextMain, Modifier.weight(1f))
+            }
+            Spacer(Modifier.height(14.dp))
+            val best = WAQTS.minByOrNull { w -> missedList.count { it.waqt.key == w.key } }
+            Column(Modifier.fillMaxWidth()) {
+                if (best != null) Text(
+                    "✓  Best waqt: ${best.name}" +
+                        if (missedList.none { it.waqt.key == best.key }) " — never missed" else "",
+                    color = TextMain, fontSize = 12.sp, lineHeight = 22.sp
+                )
+                if (missedList.isNotEmpty() && mostMissed != null) Text(
+                    "◐  Most missed: ${mostMissed.name} — ${missedList.count { it.waqt.key == mostMissed.key }} times",
+                    color = TextMain, fontSize = 12.sp, lineHeight = 22.sp
+                )
+                Text(
+                    "↑  Last month ${prevStats.percent}% → this month ${stats.percent}%",
+                    color = TextMain, fontSize = 12.sp, lineHeight = 22.sp
+                )
             }
         }
         Spacer(Modifier.height(96.dp))
