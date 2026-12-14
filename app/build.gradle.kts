@@ -10,8 +10,16 @@ android {
         applicationId = "com.mdhasibulislam.namaztracker"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "2.0"
+        versionCode = 4
+        versionName = "4.0"
+    }
+    signingConfigs {
+        getByName("debug") {
+            storeFile = file("noor.keystore")
+            storePassword = "noor123"
+            keyAlias = "noor"
+            keyPassword = "noor123"
+        }
     }
     buildTypes { release { isMinifyEnabled = false } }
     buildFeatures { compose = true }
