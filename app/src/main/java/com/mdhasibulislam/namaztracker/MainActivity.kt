@@ -395,7 +395,7 @@ fun WaqtIcon(key: String, modifier: Modifier = Modifier) {
                     strokeWidth = 2.dp.toPx(), cap = StrokeCap.Round)
             }
             "dhuhr", "asr" -> { // full sun with rays (asr: lower, warmer)
-                val cy = size.height * if (key == "dhuhr") 0.5f else 0.58f
+                val cy = size.height * (if (key == "dhuhr") 0.5f else 0.58f)
                 val color = if (key == "dhuhr") gold else Color(0xFFF2994A)
                 for (i in 0 until 8) {
                     val a = Math.toRadians(i * 45.0)
