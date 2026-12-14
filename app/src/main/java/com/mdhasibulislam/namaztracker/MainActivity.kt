@@ -165,7 +165,7 @@ fun TodayScreen(store: Store) {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 Text("$doneCount/৫", color = TextMain, fontSize = 40.sp, fontWeight = FontWeight.ExtraBold)
                 Text("ওয়াক্ত সম্পন্ন", color = Muted, fontSize = 12.sp)
-                if (doneCount == 5) Text("আলহামদুলিল্লাহ 🌙", color = Gold, fontSize = 14.sp)
+                if (doneCount == 5) Text("আলহামদুলিল্লাহ", color = Gold, fontSize = 14.sp)
             }
             WAQTS.forEachIndexed { i, w ->
                 val angle = Math.toRadians(-90.0 + i * 72.0)
@@ -180,8 +180,8 @@ fun TodayScreen(store: Store) {
                     contentAlignment = Alignment.Center
                 ) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Text(if (done) "✓" else w.icon, fontSize = 16.sp,
-                            color = if (done) Bg else TextMain, fontWeight = FontWeight.Bold)
+                        if (done) Text("✓", fontSize = 16.sp, color = Bg, fontWeight = FontWeight.Bold)
+                        else WaqtIcon(w.key, Modifier.size(20.dp))
                         Text(w.name, fontSize = 10.sp, color = if (done) Bg else Muted)
                     }
                 }
@@ -191,7 +191,7 @@ fun TodayScreen(store: Store) {
         Text("ওয়াক্তে tap করলেই tick হবে", color = Muted, fontSize = 12.sp)
         Spacer(Modifier.height(20.dp))
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            StatCard("🔥 ${store.streak()} দিন", "টানা streak", Gold, Modifier.weight(1f))
+            StatCard("${store.streak()} দিন", "টানা streak", Gold, Modifier.weight(1f))
             StatCard("${store.monthPercent()}%", "এই মাসে", TextMain, Modifier.weight(1f))
             StatCard("${store.qaza}", "কাজা বাকি", TextMain, Modifier.weight(1f))
         }
@@ -365,6 +365,56 @@ fun SkyBackground() {
                 topLeft = Offset(minaretX - size.width * 0.012f, horizon - size.height * 0.295f),
                 size = Size(size.width * 0.046f, size.height * 0.07f))
 
+        }
+    }
+}
+
+
+/** Original vector icons drawn in code — no emoji. */
+@Composable
+fun WaqtIcon(key: String, modifier: Modifier = Modifier) {
+    Canvas(modifier) {
+        val gold = Color(0xFFF5C542)
+        val cx = size.width / 2
+        when (key) {
+            "fajr", "maghrib" -> { // half sun over horizon + arrow up/down
+                val cy = size.height * 0.62f
+                drawArc(gold, startAngle = 180f, sweepAngle = 180f, useCenter = true,
+                    topLeft = Offset(cx - size.width * 0.28f, cy - size.height * 0.28f),
+                    size = Size(size.width * 0.56f, size.height * 0.56f))
+                drawLine(gold, Offset(size.width * 0.12f, cy + 2.dp.toPx()),
+                    Offset(size.width * 0.88f, cy + 2.dp.toPx()), strokeWidth = 2.dp.toPx(), cap = StrokeCap.Round)
+                val up = key == "fajr"
+                val ay = if (up) size.height * 0.14f else size.height * 0.30f
+                val dir = if (up) 1f else -1f
+                drawLine(gold, Offset(cx, ay + dir * 6.dp.toPx()), Offset(cx, ay - dir * 2.dp.toPx()),
+                    strokeWidth = 2.dp.toPx(), cap = StrokeCap.Round)
+                drawLine(gold, Offset(cx - 4.dp.toPx(), ay + dir * 2.dp.toPx()), Offset(cx, ay - dir * 2.dp.toPx()),
+                    strokeWidth = 2.dp.toPx(), cap = StrokeCap.Round)
+                drawLine(gold, Offset(cx + 4.dp.toPx(), ay + dir * 2.dp.toPx()), Offset(cx, ay - dir * 2.dp.toPx()),
+                    strokeWidth = 2.dp.toPx(), cap = StrokeCap.Round)
+            }
+            "dhuhr", "asr" -> { // full sun with rays (asr: lower, warmer)
+                val cy = size.height * if (key == "dhuhr") 0.5f else 0.58f
+                val color = if (key == "dhuhr") gold else Color(0xFFF2994A)
+                for (i in 0 until 8) {
+                    val a = Math.toRadians(i * 45.0)
+                    val r1 = size.width * 0.30f; val r2 = size.width * 0.44f
+                    drawLine(color,
+                        Offset(cx + (r1 * cos(a)).toFloat(), cy + (r1 * sin(a)).toFloat()),
+                        Offset(cx + (r2 * cos(a)).toFloat(), cy + (r2 * sin(a)).toFloat()),
+                        strokeWidth = 2.dp.toPx(), cap = StrokeCap.Round)
+                }
+                drawCircle(color, radius = size.width * 0.24f, center = Offset(cx, cy))
+            }
+            else -> { // isha: crescent moon + star
+                drawCircle(Color(0xFFF4F1DE), radius = size.width * 0.34f,
+                    center = Offset(cx - size.width * 0.06f, size.height * 0.5f))
+                drawCircle(Card, radius = size.width * 0.30f,
+                    center = Offset(cx + size.width * 0.10f, size.height * 0.38f))
+                drawCircle(gold, radius = 2.2.dp.toPx(),
+                    center = Offset(size.width * 0.80f, size.height * 0.24f))
+            }
         }
     }
 }
