@@ -18,6 +18,9 @@ import kotlin.math.*
  *  Fajr 18°, Isha 17°, Asr Hanafi (shadow factor 2). */
 object PrayerTimes {
     var lastSunrise: Double = 6.5
+    var fajrAngle = 18.0
+    var ishaAngle = 17.0
+    var asrFactor = 2.0
     fun sunriseTime(date: LocalDate, lat: Double, lng: Double): LocalTime {
         forDate(date, lat, lng)
         val mins = (fixHour(lastSunrise) * 60).roundToInt()
@@ -39,13 +42,13 @@ object PrayerTimes {
                 (cos(rad(decl)) * cos(rad(lat)))
             return acos(cosH.coerceIn(-1.0, 1.0)) * 180 / PI / 15
         }
-        val fajr = noon - hourAngle(18.0)
+        val fajr = noon - hourAngle(fajrAngle)
         val sunrise = noon - hourAngle(0.833)
         val dhuhr = noon + 2.0 / 60
-        val asrAngle = atan(1.0 / (2.0 + tan(rad(abs(lat - decl))))) * 180 / PI
+        val asrAngle = atan(1.0 / (asrFactor + tan(rad(abs(lat - decl))))) * 180 / PI
         val asr = noon + hourAngle(-asrAngle)
         val maghrib = noon + hourAngle(0.833)
-        val isha = noon + hourAngle(17.0)
+        val isha = noon + hourAngle(ishaAngle)
         lastSunrise = sunrise
         return listOf(fajr, dhuhr, asr, maghrib, isha).map { h ->
             val mins = (fixHour(h) * 60).roundToInt()
@@ -67,11 +70,28 @@ object PrayerTimes {
 object PrayerAlarms {
     fun scheduleAll(context: Context) {
         val store = Store(context)
+        store.applyPrayerSettings()
         val (lat, lng) = store.location()
         val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
         val now = LocalDateTime.now()
         val todayTimes = PrayerTimes.forDate(now.toLocalDate(), lat, lng)
         val tomorrowTimes = PrayerTimes.forDate(now.toLocalDate().plusDays(1), lat, lng)
+        if (!store.notificationsOn) {
+            WAQTS.forEachIndexed { i, w ->
+                val intent = Intent(context, PrayerAlarmReceiver::class.java)
+                val pending = PendingIntent.getBroadcast(
+                    context, 100 + i, intent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+                alarmManager.cancel(pending)
+                val remindPending = PendingIntent.getBroadcast(
+                    context, 400 + i, intent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+                alarmManager.cancel(remindPending)
+            }
+            return
+        }
         WAQTS.forEachIndexed { i, w ->
             var next = LocalDateTime.of(now.toLocalDate(), todayTimes[i])
             if (!next.isAfter(now)) next = LocalDateTime.of(now.toLocalDate().plusDays(1), tomorrowTimes[i])
@@ -88,7 +108,63 @@ object PrayerAlarms {
             } catch (e: SecurityException) {
                 alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, pending)
             }
+            if (store.remindBefore) {
+                val remindAt = triggerAt - 10 * 60 * 1000L
+                if (remindAt > System.currentTimeMillis()) {
+                    val remindIntent = Intent(context, PrayerAlarmReceiver::class.java)
+                        .putExtra("key", w.key).putExtra("name", w.name)
+                        .putExtra("time", formatTime(next.toLocalTime()))
+                        .putExtra("remind", true)
+                    val remindPending = PendingIntent.getBroadcast(
+                        context, 400 + i, remindIntent,
+                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                    )
+                    try {
+                        alarmManager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, remindAt, remindPending)
+                    } catch (e: SecurityException) {
+                        alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, remindAt, remindPending)
+                    }
+                }
+            }
         }
+        // Monthly report notification on the 1st, 9 AM
+        if (store.reportNotification) {
+            val first = now.toLocalDate().withDayOfMonth(1).plusMonths(1).atTime(9, 0)
+            val reportIntent = Intent(context, ReportReceiver::class.java)
+            val reportPending = PendingIntent.getBroadcast(
+                context, 900, reportIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val reportAt = first.atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
+            try {
+                alarmManager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, reportAt, reportPending)
+            } catch (e: SecurityException) {
+                alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, reportAt, reportPending)
+            }
+        }
+    }
+}
+
+class ReportReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        manager.createNotificationChannel(
+            NotificationChannel("prayer", "Prayer times", NotificationManager.IMPORTANCE_HIGH)
+        )
+        val openApp = PendingIntent.getActivity(
+            context, 0, Intent(context, MainActivity::class.java),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val notification = NotificationCompat.Builder(context, "prayer")
+            .setSmallIcon(R.drawable.ic_launcher)
+            .setContentTitle("Monthly report is ready")
+            .setContentText("Open Noor to see last month's prayer report")
+            .setContentIntent(openApp)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setAutoCancel(true)
+            .build()
+        manager.notify(900, notification)
+        PrayerAlarms.scheduleAll(context)
     }
 }
 
@@ -103,6 +179,7 @@ class PrayerAlarmReceiver : BroadcastReceiver() {
         val key = intent.getStringExtra("key") ?: return
         val name = intent.getStringExtra("name") ?: "Prayer"
         val time = intent.getStringExtra("time") ?: ""
+        val remind = intent.getBooleanExtra("remind", false)
         val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         manager.createNotificationChannel(
             NotificationChannel("prayer", "Prayer times", NotificationManager.IMPORTANCE_HIGH)
@@ -121,8 +198,8 @@ class PrayerAlarmReceiver : BroadcastReceiver() {
         }
         val notification = NotificationCompat.Builder(context, "prayer")
             .setSmallIcon(R.drawable.ic_launcher)
-            .setContentTitle("$name time")
-            .setContentText("It's $time — time for $name prayer")
+            .setContentTitle(if (remind) "$name in 10 minutes" else "$name time")
+            .setContentText(if (remind) "$name prayer starts at $time" else "It's $time — time for $name prayer")
             .setContentIntent(openApp)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setCategory(NotificationCompat.CATEGORY_ALARM)

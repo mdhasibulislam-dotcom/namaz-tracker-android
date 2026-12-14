@@ -43,12 +43,28 @@ import kotlin.concurrent.thread
 import kotlin.math.cos
 import kotlin.math.sin
 
-val Bg = Color(0xFF0F1F1A)
-val Card = Color(0xFF17352A)
-val Green = Color(0xFF2ECC8F)
-val Gold = Color(0xFFF5C542)
-val Muted = Color(0xFF9FC5B2)
-val TextMain = Color(0xFFEEF5F1)
+data class NoorTheme(
+    val name: String, val bg: Color, val card: Color, val accent: Color,
+    val gold: Color, val muted: Color, val text: Color, val onAccent: Color
+)
+
+val THEMES = listOf(
+    NoorTheme("Noor Green", Color(0xFF0F1F1A), Color(0xFF17352A), Color(0xFF2ECC8F), Color(0xFFF5C542), Color(0xFF9FC5B2), Color(0xFFEEF5F1), Color(0xFF0F1F1A)),
+    NoorTheme("Midnight Blue", Color(0xFF0D1B2E), Color(0xFF122A44), Color(0xFFF5C542), Color(0xFFF5C542), Color(0xFF8FB8D8), Color(0xFFEEF5F1), Color(0xFF0D1B2E)),
+    NoorTheme("Twilight Purple", Color(0xFF17102A), Color(0xFF241A40), Color(0xFFB388FF), Color(0xFFF5C542), Color(0xFFB9A8D8), Color(0xFFF1ECFA), Color(0xFF17102A)),
+    NoorTheme("Desert Sand", Color(0xFF1F150C), Color(0xFF33200F), Color(0xFFF2994A), Color(0xFFF5C542), Color(0xFFD8BFA8), Color(0xFFFAF1E8), Color(0xFF1F150C)),
+    NoorTheme("Cream Light", Color(0xFFF7F3E8), Color(0xFFFFFFFF), Color(0xFF1F7A5C), Color(0xFFB8860B), Color(0xFF5A7A6A), Color(0xFF0F3D33), Color(0xFFFFFFFF)),
+    NoorTheme("Pure Black", Color(0xFF000000), Color(0xFF141414), Color(0xFFFFFFFF), Color(0xFFF5C542), Color(0xFF9A9A9A), Color(0xFFFFFFFF), Color(0xFF000000))
+)
+
+var currentTheme by mutableStateOf(THEMES[0])
+val Bg: Color get() = currentTheme.bg
+val Card: Color get() = currentTheme.card
+val Green: Color get() = currentTheme.accent
+val Gold: Color get() = currentTheme.gold
+val Muted: Color get() = currentTheme.muted
+val TextMain: Color get() = currentTheme.text
+val OnAccent: Color get() = currentTheme.onAccent
 
 data class Waqt(val key: String, val name: String)
 
@@ -100,6 +116,34 @@ class Store(context: Context) {
     fun saveAyat(parts: List<String>) = prefs.edit()
         .putString("ayatAr", parts[0]).putString("ayatEn", parts[1])
         .putString("ayatBn", parts[2]).putString("ayatRef", parts[3]).apply()
+    var themeIndex: Int
+        get() = prefs.getInt("theme", 0)
+        set(v) = prefs.edit().putInt("theme", v).apply()
+    var notificationsOn: Boolean
+        get() = prefs.getBoolean("notif", true)
+        set(v) = prefs.edit().putBoolean("notif", v).apply()
+    var remindBefore: Boolean
+        get() = prefs.getBoolean("remind10", false)
+        set(v) = prefs.edit().putBoolean("remind10", v).apply()
+    var asrHanafi: Boolean
+        get() = prefs.getBoolean("asrHanafi", true)
+        set(v) = prefs.edit().putBoolean("asrHanafi", v).apply()
+    var methodIndex: Int
+        get() = prefs.getInt("method", 1)
+        set(v) = prefs.edit().putInt("method", v).apply()
+    var weatherOn: Boolean
+        get() = prefs.getBoolean("weatherOn", true)
+        set(v) = prefs.edit().putBoolean("weatherOn", v).apply()
+    var reportNotification: Boolean
+        get() = prefs.getBoolean("reportNotif", true)
+        set(v) = prefs.edit().putBoolean("reportNotif", v).apply()
+    fun applyPrayerSettings() {
+        val methods = listOf(18.0 to 18.0, 18.0 to 17.0, 15.0 to 15.0, 19.5 to 17.5, 18.5 to 18.5)
+        val m = methods[methodIndex.coerceIn(0, methods.lastIndex)]
+        PrayerTimes.fajrAngle = m.first
+        PrayerTimes.ishaAngle = m.second
+        PrayerTimes.asrFactor = if (asrHanafi) 2.0 else 1.0
+    }
     fun location(): Pair<Double, Double> =
         prefs.getFloat("lat", 24.63f).toDouble() to prefs.getFloat("lng", 88.82f).toDouble()
     fun saveLocation(lat: Double, lng: Double) =
@@ -185,10 +229,12 @@ fun updateLocation(context: Context) {
 fun NoorApp() {
     val context = LocalContext.current
     val store = remember { Store(context) }
+    remember { currentTheme = THEMES[store.themeIndex.coerceIn(0, THEMES.lastIndex)]; store.applyPrayerSettings(); true }
     var tab by remember { mutableIntStateOf(0) }
     var weather by remember { mutableStateOf<Weather?>(null) }
     LaunchedEffect(Unit) {
         // Weather API when online; silently falls back to time-based sky offline
+        if (!store.weatherOn) return@LaunchedEffect
         thread {
             try {
                 val (lat, lng) = store.location()
@@ -210,7 +256,8 @@ fun NoorApp() {
                         when (tab) {
                             0 -> TodayScreen(store, weather)
                             1 -> CalendarScreen(store)
-                            else -> QazaScreen(store)
+                            2 -> QazaScreen(store)
+                            else -> SettingsScreen(store)
                         }
                     }
                 }
@@ -228,6 +275,7 @@ fun NoorApp() {
                     NavIcon(0, tab) { tab = 0 }
                     NavIcon(1, tab) { tab = 1 }
                     NavIcon(2, tab) { tab = 2 }
+                    NavIcon(3, tab) { tab = 3 }
                 }
             }
         }
@@ -245,7 +293,7 @@ fun NavIcon(index: Int, tab: Int, onClick: () -> Unit) {
         contentAlignment = Alignment.Center
     ) {
         Canvas(Modifier.size(24.dp)) {
-            val c = if (selected) Bg else Muted
+            val c = if (selected) OnAccent else Muted
             val sw = 2.1.dp.toPx()
             when (index) {
                 0 -> { // home
@@ -264,6 +312,16 @@ fun NavIcon(index: Int, tab: Int, onClick: () -> Unit) {
                     drawLine(c, Offset(size.width * .32f, size.height * .08f), Offset(size.width * .32f, size.height * .26f), sw, StrokeCap.Round)
                     drawLine(c, Offset(size.width * .68f, size.height * .08f), Offset(size.width * .68f, size.height * .26f), sw, StrokeCap.Round)
                 }
+                3 -> { // settings gear
+                    drawCircle(c, radius = size.width * .17f, center = center, style = Stroke(sw))
+                    for (i in 0 until 8) {
+                        val a = Math.toRadians(i * 45.0)
+                        drawLine(c,
+                            Offset(center.x + (size.width * .30f * cos(a)).toFloat(), center.y + (size.width * .30f * sin(a)).toFloat()),
+                            Offset(center.x + (size.width * .42f * cos(a)).toFloat(), center.y + (size.width * .42f * sin(a)).toFloat()),
+                            sw, StrokeCap.Round)
+                    }
+                }
                 else -> { // crescent
                     drawCircle(c, radius = size.width * .36f, center = Offset(size.width * .44f, size.height * .52f))
                     drawCircle(if (selected) Green else Card, radius = size.width * .31f,
@@ -281,9 +339,9 @@ fun waqtEnds(date: LocalDate, lat: Double, lng: Double, times: List<LocalTime>):
     val nextFajr = PrayerTimes.forDate(date.plusDays(1), lat, lng)[0]
     return listOf(
         LocalDateTime.of(date, sunrise),
-        LocalDateTime.of(date, times[1]),
         LocalDateTime.of(date, times[2]),
         LocalDateTime.of(date, times[3]),
+        LocalDateTime.of(date, times[4]),
         LocalDateTime.of(date.plusDays(1), nextFajr)
     )
 }
@@ -367,9 +425,16 @@ fun TodayScreen(store: Store, weather: Weather?) {
 
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
         // Sky + city header
-        Box(Modifier.fillMaxWidth().height(190.dp)) {
+        var showSupport by remember { mutableStateOf(false) }
+        Box(Modifier.fillMaxWidth().height(215.dp)) {
             SkyBackground(weather, times)
-            Column(Modifier.padding(horizontal = 20.dp, vertical = 14.dp)) {
+            Box(
+                Modifier.fillMaxWidth().height(100.dp).align(Alignment.BottomCenter)
+                    .background(androidx.compose.ui.graphics.Brush.verticalGradient(
+                        listOf(Color.Transparent, Bg)))
+            )
+            Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 14.dp)) {
+            Column(Modifier.weight(1f)) {
                 Text(
                     today.format(DateTimeFormatter.ofPattern("EEEE, d MMMM")) +
                         (weather?.let { "  ·  ${it.temp.toInt()}°C" } ?: ""),
@@ -377,7 +442,16 @@ fun TodayScreen(store: Store, weather: Weather?) {
                 )
                 Text("Today's Prayer", color = Color.White, fontSize = 23.sp, fontWeight = FontWeight.Bold)
             }
+            Box(
+                Modifier.size(38.dp).clip(CircleShape)
+                    .background(Card.copy(alpha = 0.75f))
+                    .border(1.dp, Green.copy(alpha = 0.35f), CircleShape)
+                    .clickable { showSupport = true },
+                contentAlignment = Alignment.Center
+            ) { Text("?", color = TextMain, fontSize = 17.sp, fontWeight = FontWeight.Bold) }
+            }
         }
+        if (showSupport) SupportSheet { showSupport = false }
         Column(
             Modifier.padding(horizontal = 20.dp),
             horizontalAlignment = Alignment.CenterHorizontally
@@ -835,6 +909,232 @@ fun QazaScreen(store: Store) {
                     color = TextMain, fontSize = 12.sp, lineHeight = 22.sp
                 )
             }
+        }
+        Spacer(Modifier.height(96.dp))
+    }
+}
+
+
+@Composable
+fun SupportSheet(onClose: () -> Unit) {
+    val context = LocalContext.current
+    fun open(url: String) {
+        try {
+            context.startActivity(
+                android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url))
+            )
+        } catch (e: Exception) { /* no app to open link */ }
+    }
+    androidx.compose.ui.window.Dialog(onDismissRequest = onClose) {
+        Column(
+            Modifier.padding(horizontal = 28.dp).fillMaxWidth()
+                .clip(RoundedCornerShape(20.dp)).background(Card)
+                .clickable(enabled = false) {}
+                .padding(20.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Box(
+                Modifier.size(52.dp).clip(CircleShape).background(Bg),
+                contentAlignment = Alignment.Center
+            ) { WaqtIcon("isha", Modifier.size(30.dp)) }
+            Spacer(Modifier.height(12.dp))
+            Text("Support", color = TextMain, fontSize = 17.sp, fontWeight = FontWeight.ExtraBold)
+            Spacer(Modifier.height(4.dp))
+            Text(
+                "Problem or suggestion?\nMessage the developer directly.",
+                color = Muted, fontSize = 12.sp, lineHeight = 18.sp
+            )
+            Spacer(Modifier.height(16.dp))
+            Row(
+                Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp))
+                    .background(Color(0xFF25D366))
+                    .clickable { open("https://wa.me/hasibulxyz") }
+                    .padding(horizontal = 15.dp, vertical = 13.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("WhatsApp", color = Color(0xFF06281A), fontSize = 14.sp,
+                    fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                Text("›", color = Color(0xFF06281A), fontSize = 16.sp)
+            }
+            Spacer(Modifier.height(9.dp))
+            Row(
+                Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp))
+                    .background(Color(0xFF229ED9))
+                    .clickable { open("https://t.me/hasibulxyz") }
+                    .padding(horizontal = 15.dp, vertical = 13.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("Telegram", color = Color.White, fontSize = 14.sp,
+                    fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                Text("›", color = Color.White, fontSize = 16.sp)
+            }
+        }
+    }
+}
+
+@Composable
+fun SettingToggle(title: String, subtitle: String, checked: Boolean, onChange: (Boolean) -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().padding(vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(title, color = TextMain, fontSize = 13.sp)
+            if (subtitle.isNotEmpty()) Text(subtitle, color = Muted, fontSize = 11.sp)
+        }
+        Switch(
+            checked = checked, onCheckedChange = onChange,
+            colors = SwitchDefaults.colors(
+                checkedThumbColor = Color.White, checkedTrackColor = Green,
+                uncheckedThumbColor = Muted, uncheckedTrackColor = Card
+            )
+        )
+    }
+}
+
+@Composable
+fun SettingsScreen(store: Store) {
+    val context = LocalContext.current
+    var refresh by remember { mutableIntStateOf(0) }
+    fun changed() { refresh++; PrayerAlarms.scheduleAll(context) }
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp)) {
+        Spacer(Modifier.height(14.dp))
+        Text("Noor · prayer tracker", color = Muted, fontSize = 12.sp)
+        Text("Settings", color = TextMain, fontSize = 23.sp, fontWeight = FontWeight.Bold)
+
+        Spacer(Modifier.height(18.dp))
+        Text("THEME", color = Green, fontSize = 10.sp, fontWeight = FontWeight.ExtraBold)
+        Spacer(Modifier.height(4.dp))
+        Text("Customize theme", color = TextMain, fontSize = 16.sp, fontWeight = FontWeight.ExtraBold)
+        Spacer(Modifier.height(12.dp))
+        for (rowStart in THEMES.indices step 2) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                for (i in rowStart until minOf(rowStart + 2, THEMES.size)) {
+                    val theme = THEMES[i]
+                    val selected = store.themeIndex == i
+                    Column(
+                        Modifier.weight(1f).clip(RoundedCornerShape(16.dp))
+                            .background(theme.bg)
+                            .border(
+                                if (selected) 2.dp else 1.dp,
+                                if (selected) Green else theme.muted.copy(alpha = 0.4f),
+                                RoundedCornerShape(16.dp)
+                            )
+                            .clickable {
+                                store.themeIndex = i
+                                currentTheme = theme
+                                refresh++
+                            }
+                            .padding(10.dp)
+                    ) {
+                        Box(
+                            Modifier.fillMaxWidth().height(58.dp)
+                                .clip(RoundedCornerShape(11.dp)).background(theme.card)
+                        ) {
+                            Box(
+                                Modifier.align(Alignment.BottomStart).padding(8.dp)
+                                    .clip(RoundedCornerShape(999.dp)).background(theme.accent)
+                                    .padding(horizontal = 8.dp, vertical = 3.dp)
+                            ) {
+                                Text("✓ Done", color = theme.onAccent, fontSize = 9.sp,
+                                    fontWeight = FontWeight.ExtraBold)
+                            }
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(theme.name, color = theme.text, fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                            if (selected) Text("✓", color = Green, fontWeight = FontWeight.ExtraBold)
+                        }
+                        Spacer(Modifier.height(6.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            listOf(theme.bg, theme.card, theme.accent, theme.gold).forEach { c ->
+                                Box(Modifier.size(16.dp).clip(CircleShape).background(c)
+                                    .border(1.dp, theme.muted.copy(alpha = 0.4f), CircleShape))
+                            }
+                        }
+                    }
+                }
+                if (rowStart + 1 >= THEMES.size) Spacer(Modifier.weight(1f))
+            }
+            Spacer(Modifier.height(10.dp))
+        }
+
+        Spacer(Modifier.height(8.dp))
+        Text("NOTIFICATIONS", color = Green, fontSize = 10.sp, fontWeight = FontWeight.ExtraBold)
+        Spacer(Modifier.height(8.dp))
+        Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Card).padding(horizontal = 15.dp)) {
+            SettingToggle("Prayer notifications", "Popup at waqt time with Done / Skip",
+                store.notificationsOn) { store.notificationsOn = it; changed() }
+            Box(Modifier.fillMaxWidth().height(1.dp).background(Muted.copy(alpha = 0.2f)))
+            SettingToggle("Remind before waqt", "10 minutes early",
+                store.remindBefore) { store.remindBefore = it; changed() }
+        }
+
+        Spacer(Modifier.height(16.dp))
+        Text("PRAYER TIMES", color = Green, fontSize = 10.sp, fontWeight = FontWeight.ExtraBold)
+        Spacer(Modifier.height(8.dp))
+        Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Card).padding(horizontal = 15.dp)) {
+            val (lat, lng) = store.location()
+            Row(Modifier.fillMaxWidth().padding(vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("Location", color = TextMain, fontSize = 13.sp)
+                    Text(String.format("%.3f, %.3f · auto", lat, lng), color = Muted, fontSize = 11.sp)
+                }
+                Text("Update", color = Green, fontSize = 12.sp, fontWeight = FontWeight.Bold,
+                    modifier = Modifier.clickable { updateLocation(context); refresh++ }
+                        .padding(6.dp))
+            }
+            Box(Modifier.fillMaxWidth().height(1.dp).background(Muted.copy(alpha = 0.2f)))
+            Row(Modifier.fillMaxWidth().padding(vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text("Asr calculation", color = TextMain, fontSize = 13.sp, modifier = Modifier.weight(1f))
+                listOf(true to "Hanafi", false to "Shafi").forEach { (value, label) ->
+                    Box(
+                        Modifier.clip(RoundedCornerShape(999.dp))
+                            .background(if (store.asrHanafi == value) Green else Bg)
+                            .clickable {
+                                store.asrHanafi = value; store.applyPrayerSettings(); changed()
+                            }
+                            .padding(horizontal = 12.dp, vertical = 5.dp)
+                    ) {
+                        Text(label, color = if (store.asrHanafi == value) OnAccent else Muted,
+                            fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    }
+                    Spacer(Modifier.width(6.dp))
+                }
+            }
+            Box(Modifier.fillMaxWidth().height(1.dp).background(Muted.copy(alpha = 0.2f)))
+            Column(Modifier.fillMaxWidth().padding(vertical = 12.dp)) {
+                Text("Calculation method", color = TextMain, fontSize = 13.sp)
+                Spacer(Modifier.height(8.dp))
+                val methods = listOf("Karachi", "Muslim World League", "ISNA", "Egypt", "Makkah")
+                methods.forEachIndexed { i, name ->
+                    Row(
+                        Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp))
+                            .background(if (store.methodIndex == i) Bg else Color.Transparent)
+                            .clickable {
+                                store.methodIndex = i; store.applyPrayerSettings(); changed()
+                            }
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(name, color = TextMain, fontSize = 12.sp, modifier = Modifier.weight(1f))
+                        if (store.methodIndex == i)
+                            Text("✓", color = Green, fontWeight = FontWeight.ExtraBold)
+                    }
+                }
+            }
+        }
+
+        Spacer(Modifier.height(16.dp))
+        Text("APP", color = Green, fontSize = 10.sp, fontWeight = FontWeight.ExtraBold)
+        Spacer(Modifier.height(8.dp))
+        Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Card).padding(horizontal = 15.dp)) {
+            SettingToggle("Weather in header", "Live sky when online",
+                store.weatherOn) { store.weatherOn = it; refresh++ }
+            Box(Modifier.fillMaxWidth().height(1.dp).background(Muted.copy(alpha = 0.2f)))
+            SettingToggle("Monthly report notification", "On the 1st of every month",
+                store.reportNotification) { store.reportNotification = it; changed() }
         }
         Spacer(Modifier.height(96.dp))
     }
