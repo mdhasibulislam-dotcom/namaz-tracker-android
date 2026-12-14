@@ -111,13 +111,40 @@ data class Weather(val temp: Double, val code: Int, val cloud: Int)
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val perms = mutableListOf(Manifest.permission.ACCESS_COARSE_LOCATION, Manifest.permission.ACCESS_FINE_LOCATION)
-        if (Build.VERSION.SDK_INT >= 33) perms.add(Manifest.permission.POST_NOTIFICATIONS)
-        val missing = perms.filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
-        if (missing.isNotEmpty()) ActivityCompat.requestPermissions(this, missing.toTypedArray(), 1)
+        requestNextPermission()
         updateLocation(this)
         PrayerAlarms.scheduleAll(this)
         setContent { NoorApp() }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        updateLocation(this)
+        PrayerAlarms.scheduleAll(this)
+    }
+
+    /** Ask one permission group at a time so Android shows every dialog. */
+    private fun requestNextPermission() {
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.POST_NOTIFICATIONS), 2)
+        } else if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+            ActivityCompat.requestPermissions(
+                this,
+                arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION),
+                1
+            )
+        }
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int, permissions: Array<out String>, grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        updateLocation(this)
+        PrayerAlarms.scheduleAll(this)
+        requestNextPermission()
     }
 }
 
@@ -131,6 +158,25 @@ fun updateLocation(context: Context) {
         if (loc != null) {
             Store(context).saveLocation(loc.latitude, loc.longitude)
             PrayerAlarms.scheduleAll(context)
+        }
+        // Actively request a fresh fix (last-known is often empty)
+        val listener = object : android.location.LocationListener {
+            override fun onLocationChanged(location: android.location.Location) {
+                Store(context).saveLocation(location.latitude, location.longitude)
+                PrayerAlarms.scheduleAll(context)
+                try { lm.removeUpdates(this) } catch (e: Exception) {}
+            }
+            override fun onProviderEnabled(provider: String) {}
+            override fun onProviderDisabled(provider: String) {}
+            @Deprecated("deprecated") override fun onStatusChanged(p: String?, s: Int, e: Bundle?) {}
+        }
+        listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER).forEach { provider ->
+            try {
+                if (lm.isProviderEnabled(provider)) {
+                    lm.requestLocationUpdates(provider, 0L, 0f, listener, android.os.Looper.getMainLooper())
+                }
+            } catch (e: SecurityException) { /* permission not granted yet */ }
+              catch (e: Exception) { /* provider unavailable */ }
         }
     } catch (e: Exception) { /* keep saved/default location */ }
 }
