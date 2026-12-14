@@ -195,6 +195,54 @@ fun TodayScreen(store: Store) {
             StatCard("${store.monthPercent()}%", "এই মাসে", TextMain, Modifier.weight(1f))
             StatCard("${store.qaza}", "কাজা বাকি", TextMain, Modifier.weight(1f))
         }
+        Spacer(Modifier.height(14.dp))
+        val nextIdx = WAQTS.indexOfFirst { LocalTime.of(it.hour, it.minute) > now }
+        val next = if (nextIdx >= 0) WAQTS[nextIdx] else WAQTS[0]
+        Row(
+            Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Card).padding(18.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            WaqtIcon(next.key, Modifier.size(34.dp))
+            Spacer(Modifier.width(14.dp))
+            Column {
+                Text("পরের ওয়াক্ত", color = Muted, fontSize = 12.sp)
+                Text(next.name, color = TextMain, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+            }
+            Spacer(Modifier.weight(1f))
+            Text(
+                String.format("%d:%02d", if (next.hour > 12) next.hour - 12 else next.hour, next.minute),
+                color = Gold, fontSize = 22.sp, fontWeight = FontWeight.ExtraBold
+            )
+        }
+        Spacer(Modifier.height(14.dp))
+        Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Card).padding(18.dp)) {
+            WAQTS.forEachIndexed { i, w ->
+                val done = store.isDone(today, w.key)
+                Row(
+                    Modifier.fillMaxWidth().clickable { store.setDone(today, w.key, !done); refresh++ }
+                        .padding(vertical = 9.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    WaqtIcon(w.key, Modifier.size(24.dp))
+                    Spacer(Modifier.width(12.dp))
+                    Text(w.name, color = TextMain, fontSize = 16.sp)
+                    Spacer(Modifier.weight(1f))
+                    Text(
+                        String.format("%d:%02d", if (w.hour > 12) w.hour - 12 else w.hour, w.minute),
+                        color = Muted, fontSize = 14.sp
+                    )
+                    Spacer(Modifier.width(14.dp))
+                    Box(
+                        Modifier.size(26.dp).clip(CircleShape)
+                            .background(if (done) Green else Color(0xFF1F4D3A)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (done) Text("✓", color = Bg, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+                if (i < WAQTS.lastIndex) Box(Modifier.fillMaxWidth().height(1.dp).background(Color(0xFF1F4D3A)))
+            }
+        }
     }
 }
 
@@ -292,7 +340,7 @@ fun SkyBackground() {
         hourFloat < 19f -> Color(0xFF3A2E5E) to Color(0xFFE86A4A)      // sunset
         else -> Color(0xFF060D18) to Color(0xFF0F1F1A)                // night
     }
-    BoxWithConstraints(Modifier.fillMaxWidth().fillMaxHeight(0.42f)) {
+    BoxWithConstraints(Modifier.fillMaxWidth().height(300.dp)) {
         Canvas(Modifier.fillMaxSize()) {
             drawRect(
                 brush = androidx.compose.ui.graphics.Brush.verticalGradient(listOf(top, bottom))
@@ -316,8 +364,8 @@ fun SkyBackground() {
                 // Moon + stars at night
                 val moonX = size.width * 0.78f
                 val moonY = size.height * 0.16f
-                drawCircle(Color(0xFFF4F1DE), radius = 26.dp.toPx(), center = Offset(moonX, moonY))
-                drawCircle(top, radius = 22.dp.toPx(), center = Offset(moonX + 12.dp.toPx(), moonY - 6.dp.toPx()))
+                drawCircle(Color(0xFFF4F1DE), radius = 17.dp.toPx(), center = Offset(moonX, moonY))
+                drawCircle(top, radius = 14.dp.toPx(), center = Offset(moonX + 8.dp.toPx(), moonY - 4.dp.toPx()))
                 val starPositions = listOf(
                     0.12f to 0.08f, 0.3f to 0.15f, 0.55f to 0.06f, 0.68f to 0.22f,
                     0.2f to 0.28f, 0.45f to 0.2f, 0.88f to 0.3f, 0.08f to 0.4f
@@ -330,7 +378,7 @@ fun SkyBackground() {
 
             // City skyline silhouette: sun rises in the east (left) and sets in the west (right) over the city
             val horizon = size.height * 0.94f
-            val silhouette = Color(0xFF0B1A24).copy(alpha = 0.92f)
+            val silhouette = Color(0xFF122A3A)
             val buildings = listOf(
                 0.00f to 0.10f, 0.07f to 0.16f, 0.15f to 0.09f, 0.22f to 0.20f,
                 0.31f to 0.12f, 0.39f to 0.17f, 0.48f to 0.10f, 0.56f to 0.22f,
