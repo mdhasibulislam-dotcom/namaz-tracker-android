@@ -33,13 +33,16 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.app.ActivityCompat
+import java.net.HttpURLConnection
 import java.net.URL
+import java.util.Locale
 import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.YearMonth
 import java.time.LocalTime
 import java.time.format.DateTimeFormatter
-import kotlin.concurrent.thread
+import kotlinx.coroutines.delay
+import org.json.JSONObject
 import kotlin.math.cos
 import kotlin.math.sin
 
@@ -63,18 +66,18 @@ class Store(context: Context) {
         while (countOn(day) == 5) { s++; day = day.minusDays(1) }
         return s
     }
-    fun monthPercent(): Int {
+    fun monthPercent(): Int = monthStats(this, YearMonth.now()).percent
+    fun bestStreak(): Int {
+        var best = 0; var run = 0
+        var day = LocalDate.ofEpochDay(trackingStart() / 86400000L).minusDays(1)
         val today = LocalDate.now()
-        var done = 0; var total = 0
-        for (d in 1..today.dayOfMonth) { done += countOn(today.withDayOfMonth(d)); total += 5 }
-        return if (total == 0) 0 else done * 100 / total
+        while (!day.isAfter(today)) {
+            if (countOn(day) == 5) { run++; if (run > best) best = run } else run = 0
+            day = day.plusDays(1)
+        }
+        return maxOf(best, streak())
     }
-    var qaza: Int
-        get() = prefs.getInt("qaza", 0)
-        set(v) = prefs.edit().putInt("qaza", v.coerceAtLeast(0)).apply()
-    fun qazaOf(key: String) = prefs.getInt("qaza-$key", 0)
-    fun setQazaOf(key: String, v: Int) =
-        prefs.edit().putInt("qaza-$key", v.coerceAtLeast(0)).apply()
+    fun hasLocation(): Boolean = prefs.contains("lat")
     fun isMadeUp(date: LocalDate, key: String) = prefs.getBoolean("madeup-$date-$key", false)
     fun setMadeUp(date: LocalDate, key: String, v: Boolean) =
         prefs.edit().putBoolean("madeup-$date-$key", v).apply()
@@ -92,7 +95,9 @@ class Store(context: Context) {
     }
     fun saveAyat(parts: List<String>) = prefs.edit()
         .putString("ayatAr", parts[0]).putString("ayatEn", parts[1])
-        .putString("ayatBn", parts[2]).putString("ayatRef", parts[3]).apply()
+        .putString("ayatBn", parts[2]).putString("ayatRef", parts[3])
+        .putString("ayatDate", LocalDate.now().toString()).apply()
+    fun ayatIsToday(): Boolean = prefs.getString("ayatDate", null) == LocalDate.now().toString()
     var themeIndex: Int
         get() = prefs.getInt("theme", 0)
         set(v) = prefs.edit().putInt("theme", v).apply()
@@ -106,19 +111,24 @@ class Store(context: Context) {
         get() = prefs.getBoolean("asrHanafi", true)
         set(v) = prefs.edit().putBoolean("asrHanafi", v).apply()
     var methodIndex: Int
-        get() = prefs.getInt("method", 1)
+        get() = prefs.getInt("method", 0)
         set(v) = prefs.edit().putInt("method", v).apply()
-    var weatherOn: Boolean
-        get() = prefs.getBoolean("weatherOn", true)
-        set(v) = prefs.edit().putBoolean("weatherOn", v).apply()
+    var weatherOn: Boolean by mutableStateOf(prefs.getBoolean("weatherOn", true))
+        private set
+    fun setWeatherOn(v: Boolean) {
+        weatherOn = v
+        prefs.edit().putBoolean("weatherOn", v).apply()
+    }
     var reportNotification: Boolean
         get() = prefs.getBoolean("reportNotif", true)
         set(v) = prefs.edit().putBoolean("reportNotif", v).apply()
     fun applyPrayerSettings() {
         val methods = listOf(18.0 to 18.0, 18.0 to 17.0, 15.0 to 15.0, 19.5 to 17.5, 18.5 to 18.5)
-        val m = methods[methodIndex.coerceIn(0, methods.lastIndex)]
+        val idx = methodIndex.coerceIn(0, methods.lastIndex)
+        val m = methods[idx]
         PrayerTimes.fajrAngle = m.first
         PrayerTimes.ishaAngle = m.second
+        PrayerTimes.ishaMinutesAfterMaghrib = if (idx == 4) 90 else 0
         PrayerTimes.asrFactor = if (asrHanafi) 2.0 else 1.0
     }
     fun location(): Pair<Double, Double> =
@@ -144,13 +154,20 @@ class MainActivity : ComponentActivity() {
         PrayerAlarms.scheduleAll(this)
     }
 
-    /** Ask one permission group at a time so Android shows every dialog. */
+    private var askedNotification = false
+    private var askedLocation = false
+    /** Ask each permission at most once per launch; never loop after a deny. */
     private fun requestNextPermission() {
-        if (Build.VERSION.SDK_INT >= 33 &&
+        if (!askedNotification && Build.VERSION.SDK_INT >= 33 &&
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) {
+            askedNotification = true
             ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.POST_NOTIFICATIONS), 2)
-        } else if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+        } else if (!askedLocation &&
+            checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED &&
+            checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) != PackageManager.PERMISSION_GRANTED
+        ) {
+            askedLocation = true
             ActivityCompat.requestPermissions(
                 this,
                 arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION),
@@ -169,28 +186,36 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-fun updateLocation(context: Context) {
+private var locationListener: android.location.LocationListener? = null
+private var lastLocationRequestMs = 0L
+
+fun updateLocation(context: Context, force: Boolean = false) {
+    val appContext = context.applicationContext
+    val nowMs = System.currentTimeMillis()
+    if (!force && nowMs - lastLocationRequestMs < 10 * 60 * 1000L) return
+    lastLocationRequestMs = nowMs
     try {
-        val lm = context.getSystemService(Context.LOCATION_SERVICE) as LocationManager
-        val loc = listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER, LocationManager.PASSIVE_PROVIDER)
-            .firstNotNullOfOrNull { p ->
-                try { lm.getLastKnownLocation(p) } catch (e: SecurityException) { null }
-            }
-        if (loc != null) {
-            Store(context).saveLocation(loc.latitude, loc.longitude)
-            PrayerAlarms.scheduleAll(context)
+        val lm = appContext.getSystemService(Context.LOCATION_SERVICE) as LocationManager
+        val best = listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER, LocationManager.PASSIVE_PROVIDER)
+            .mapNotNull { p -> try { lm.getLastKnownLocation(p) } catch (e: SecurityException) { null } }
+            .maxByOrNull { it.time }
+        if (best != null && nowMs - best.time < 30 * 60 * 1000L) {
+            Store(appContext).saveLocation(best.latitude, best.longitude)
+            PrayerAlarms.scheduleAll(appContext)
         }
-        // Actively request a fresh fix (last-known is often empty)
+        locationListener?.let { try { lm.removeUpdates(it) } catch (e: Exception) {} }
         val listener = object : android.location.LocationListener {
             override fun onLocationChanged(location: android.location.Location) {
-                Store(context).saveLocation(location.latitude, location.longitude)
-                PrayerAlarms.scheduleAll(context)
+                Store(appContext).saveLocation(location.latitude, location.longitude)
+                PrayerAlarms.scheduleAll(appContext)
                 try { lm.removeUpdates(this) } catch (e: Exception) {}
+                if (locationListener === this) locationListener = null
             }
             override fun onProviderEnabled(provider: String) {}
             override fun onProviderDisabled(provider: String) {}
-            @Deprecated("deprecated") override fun onStatusChanged(p: String?, s: Int, e: Bundle?) {}
+            @Deprecated("deprecated") override fun onStatusChanged(p: String?, st: Int, e: Bundle?) {}
         }
+        locationListener = listener
         listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER).forEach { provider ->
             try {
                 if (lm.isProviderEnabled(provider)) {
@@ -199,6 +224,10 @@ fun updateLocation(context: Context) {
             } catch (e: SecurityException) { /* permission not granted yet */ }
               catch (e: Exception) { /* provider unavailable */ }
         }
+        android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+            try { lm.removeUpdates(listener) } catch (e: Exception) {}
+            if (locationListener === listener) locationListener = null
+        }, 60_000L)
     } catch (e: Exception) { /* keep saved/default location */ }
 }
 
@@ -207,25 +236,35 @@ fun NoorApp() {
     val context = LocalContext.current
     val store = remember { Store(context) }
     remember { currentTheme = THEMES[store.themeIndex.coerceIn(0, THEMES.lastIndex)]; store.applyPrayerSettings(); true }
-    var tab by remember { mutableIntStateOf(0) }
-    var weather by remember { mutableStateOf<Weather?>(null) }
-    LaunchedEffect(Unit) {
-        // Weather API when online; silently falls back to time-based sky offline
-        if (!store.weatherOn) return@LaunchedEffect
-        thread {
-            try {
-                val (lat, lng) = store.location()
-                val json = URL(
-                    "https://api.open-meteo.com/v1/forecast?latitude=$lat&longitude=$lng" +
-                        "&current=temperature_2m,weather_code,cloud_cover"
-                ).readText()
-                fun num(field: String): Double =
-                    Regex("\"$field\":\\s*([0-9.\\-]+)").find(json)?.groupValues?.get(1)?.toDouble() ?: 0.0
-                weather = Weather(num("temperature_2m"), num("weather_code").toInt(), num("cloud_cover").toInt())
-            } catch (e: Exception) { weather = null }
-        }
+    var tab by androidx.compose.runtime.saveable.rememberSaveable {
+        mutableIntStateOf((context as? android.app.Activity)?.intent?.getIntExtra("openTab", 0) ?: 0)
     }
-    MaterialTheme(colorScheme = darkColorScheme(background = Bg, surface = Card, primary = Green)) {
+    var appTick by remember { mutableIntStateOf(0) }
+    LaunchedEffect(Unit) { while (true) { delay(30_000L); appTick++ } }
+    val tickNow = appTick
+    var weather by remember { mutableStateOf<Weather?>(null) }
+    val weatherOnState = store.weatherOn
+    val (wLat, wLng) = store.location()
+    LaunchedEffect(weatherOnState, wLat, wLng, appTick / 60) {
+        if (!weatherOnState) { weather = null; return@LaunchedEffect }
+        try {
+            val json = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                val conn = URL(
+                    "https://api.open-meteo.com/v1/forecast?latitude=${"%.2f".format(Locale.US, wLat)}&longitude=${"%.2f".format(Locale.US, wLng)}" +
+                        "&current=temperature_2m,weather_code,cloud_cover"
+                ).openConnection() as HttpURLConnection
+                conn.connectTimeout = 8000; conn.readTimeout = 8000
+                conn.inputStream.bufferedReader().use { it.readText() }
+            }
+            val current = JSONObject(json).getJSONObject("current")
+            weather = Weather(
+                current.getDouble("temperature_2m"),
+                current.getInt("weather_code"),
+                current.getInt("cloud_cover")
+            )
+        } catch (e: Exception) { /* keep last weather / time-based sky */ }
+    }
+    MaterialTheme(colorScheme = if (currentTheme.isLight) lightColorScheme(background = Bg, surface = Card, primary = Green) else darkColorScheme(background = Bg, surface = Card, primary = Green)) {
         Surface(Modifier.fillMaxSize(), color = Bg) {
             Box(Modifier.fillMaxSize()) {
                 Column(Modifier.fillMaxSize().statusBarsPadding()) {
@@ -255,7 +294,7 @@ fun NoorApp() {
                 ) {
                     Box(
                         Modifier.offset(x = indicatorOffset)
-                            .size(width = 54.dp, height = 44.dp)
+                            .size(width = 54.dp, height = 48.dp)
                             .clip(RoundedCornerShape(999.dp))
                             .background(Green)
                     )
@@ -275,7 +314,7 @@ fun NoorApp() {
 fun NavIcon(index: Int, tab: Int, onClick: () -> Unit) {
     val selected = index == tab
     Box(
-        Modifier.size(width = 54.dp, height = 44.dp)
+        Modifier.size(width = 54.dp, height = 48.dp)
             .clip(RoundedCornerShape(999.dp))
             .clickable { onClick() },
         contentAlignment = Alignment.Center
@@ -358,6 +397,17 @@ fun missedInMonth(store: Store, month: YearMonth): List<Missed> {
     return result.sortedByDescending { it.date }
 }
 
+fun allPendingQaza(store: Store): Int {
+    var total = 0
+    var month = YearMonth.from(LocalDate.ofEpochDay(store.trackingStart() / 86400000L))
+    val nowMonth = YearMonth.now()
+    while (!month.isAfter(nowMonth)) {
+        total += missedInMonth(store, month).count { !store.isMadeUp(it.date, it.waqt.key) }
+        month = month.plusMonths(1)
+    }
+    return total
+}
+
 data class MonthStats(val done: Int, val missed: Int, val madeUp: Int, val percent: Int)
 
 fun monthStats(store: Store, month: YearMonth): MonthStats {
@@ -384,29 +434,16 @@ val AYAT_REFS = listOf(
     "16:97" to "Surah An-Nahl · 16:97", "57:4" to "Surah Al-Hadid · 57:4"
 )
 
-fun unescapeJson(t: String): String {
-    val sb = StringBuilder()
-    var i = 0
-    while (i < t.length) {
-        if (t[i] == '\\' && i + 1 < t.length) {
-            when (t[i + 1]) {
-                'u' -> { sb.append(t.substring(i + 2, i + 6).toInt(16).toChar()); i += 6 }
-                'n' -> { sb.append('\n'); i += 2 }
-                else -> { sb.append(t[i + 1]); i += 2 }
-            }
-        } else { sb.append(t[i]); i++ }
-    }
-    return sb.toString()
-}
-
 @Composable
 fun TodayScreen(store: Store, weather: Weather?) {
-    val today = LocalDate.now()
+    var tick by remember { mutableIntStateOf(0) }
+    LaunchedEffect(Unit) { while (true) { delay(20_000L); tick++ } }
+    val today = remember(tick) { LocalDate.now() }
     var refresh by remember { mutableIntStateOf(0) }
-    val doneCount = remember(refresh) { store.countOn(today) }
-    val now = LocalTime.now()
-    val (lat, lng) = store.location()
-    val times = remember(today, lat, lng) { PrayerTimes.forDate(today, lat, lng) }
+    val doneCount = remember(refresh, tick) { store.countOn(today) }
+    val now = remember(tick) { LocalTime.now() }
+    val (lat, lng) = remember(refresh, tick) { store.location() }
+    val times = remember(today, lat, lng, refresh) { PrayerTimes.forDate(today, lat, lng) }
     val currentIdx = times.indexOfLast { it <= now }
     val ends = remember(today, lat, lng) { waqtEnds(today, lat, lng, times) }
     fun locked(i: Int) = LocalDateTime.now().isAfter(ends[i])
@@ -424,7 +461,7 @@ fun TodayScreen(store: Store, weather: Weather?) {
             Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 14.dp)) {
             Column(Modifier.weight(1f)) {
                 Text(
-                    today.format(DateTimeFormatter.ofPattern("EEEE, d MMMM")) +
+                    today.format(DateTimeFormatter.ofPattern("EEEE, d MMMM", Locale.ENGLISH)) +
                         (weather?.let { "  ·  ${it.temp.toInt()}°C" } ?: ""),
                     color = Color.White.copy(alpha = 0.9f), fontSize = 12.sp
                 )
@@ -450,7 +487,7 @@ fun TodayScreen(store: Store, weather: Weather?) {
                 Canvas(Modifier.fillMaxSize()) {
                     val stroke = 11.dp.toPx()
                     drawArc(
-                        color = Color(0xFF1F4D3A), startAngle = -90f, sweepAngle = 360f,
+                        color = Track, startAngle = -90f, sweepAngle = 360f,
                         useCenter = false,
                         topLeft = Offset(stroke / 2, stroke / 2),
                         size = Size(size.width - stroke, size.height - stroke),
@@ -477,15 +514,15 @@ fun TodayScreen(store: Store, weather: Weather?) {
                     val done = store.isDone(today, w.key)
                     Box(
                         Modifier.offset(x = x, y = y).size(50.dp).clip(CircleShape)
-                            .background(if (done) Green else if (i == currentIdx) Color(0xFF1C4032) else Card)
+                            .background(if (done) Green else if (i == currentIdx) Highlight else Card)
                             .then(if (i == currentIdx && !done) Modifier.border(2.dp, Gold, CircleShape) else Modifier)
-                            .clickable(enabled = done || !locked(i)) { store.setDone(today, w.key, !done); refresh++ },
+                            .clickable(enabled = !locked(i) && !LocalDateTime.now().isBefore(LocalDateTime.of(today, times[i]))) { store.setDone(today, w.key, !done); refresh++ },
                         contentAlignment = Alignment.Center
                     ) {
                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            if (done) Text("✓", fontSize = 15.sp, color = Bg, fontWeight = FontWeight.Bold)
+                            if (done) Text("✓", fontSize = 15.sp, color = OnAccent, fontWeight = FontWeight.Bold)
                             else WaqtIcon(w.key, Modifier.size(18.dp))
-                            Text(w.name, fontSize = 9.sp, color = if (done) Bg else Muted)
+                            Text(w.name, fontSize = 9.sp, color = if (done) OnAccent else Muted)
                         }
                     }
                 }
@@ -494,11 +531,14 @@ fun TodayScreen(store: Store, weather: Weather?) {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 StatCard("${store.streak()} days", "streak", Gold, Modifier.weight(1f))
                 StatCard("${store.monthPercent()}%", "this month", TextMain, Modifier.weight(1f))
-                StatCard("${remember(refresh) { missedInMonth(store, YearMonth.now()).count { !store.isMadeUp(it.date, it.waqt.key) } }}", "qaza left", TextMain, Modifier.weight(1f))
+                StatCard("${remember(refresh, tick) { allPendingQaza(store) }}", "qaza left", TextMain, Modifier.weight(1f))
             }
             Spacer(Modifier.height(12.dp))
             val nextIdx = times.indexOfFirst { it > now }
             val next = if (nextIdx >= 0) nextIdx else 0
+            val nextIsTomorrow = nextIdx < 0
+            val nextTime = if (nextIsTomorrow)
+                PrayerTimes.forDate(today.plusDays(1), lat, lng)[0] else times[next]
             Row(
                 Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Card).padding(16.dp),
                 verticalAlignment = Alignment.CenterVertically
@@ -506,11 +546,11 @@ fun TodayScreen(store: Store, weather: Weather?) {
                 WaqtIcon(WAQTS[next].key, Modifier.size(32.dp))
                 Spacer(Modifier.width(14.dp))
                 Column {
-                    Text("Next prayer", color = Muted, fontSize = 11.sp)
+                    Text(if (nextIsTomorrow) "Next prayer · tomorrow" else "Next prayer", color = Muted, fontSize = 11.sp)
                     Text(WAQTS[next].name, color = TextMain, fontSize = 19.sp, fontWeight = FontWeight.Bold)
                 }
                 Spacer(Modifier.weight(1f))
-                Text(formatTime(times[next]), color = Gold, fontSize = 20.sp, fontWeight = FontWeight.ExtraBold)
+                Text(formatTime(nextTime), color = Gold, fontSize = 20.sp, fontWeight = FontWeight.ExtraBold)
             }
             Spacer(Modifier.height(12.dp))
             WAQTS.forEachIndexed { i, w ->
@@ -520,7 +560,7 @@ fun TodayScreen(store: Store, weather: Weather?) {
                 Row(
                     Modifier.fillMaxWidth()
                         .clip(RoundedCornerShape(14.dp))
-                        .background(if (isNow) Color(0xFF1D4032) else Card)
+                        .background(if (isNow) Highlight else Card)
                         .then(
                             when {
                                 isNow -> Modifier.border(1.dp, Gold, RoundedCornerShape(14.dp))
@@ -528,7 +568,7 @@ fun TodayScreen(store: Store, weather: Weather?) {
                                 else -> Modifier
                             }
                         )
-                        .clickable(enabled = done || !locked(i)) { store.setDone(today, w.key, !done); refresh++ }
+                        .clickable(enabled = !locked(i) && !LocalDateTime.now().isBefore(LocalDateTime.of(today, times[i]))) { store.setDone(today, w.key, !done); refresh++ }
                         .padding(horizontal = 14.dp, vertical = 12.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
@@ -603,17 +643,25 @@ fun CalendarScreen(store: Store) {
         )
     }
     LaunchedEffect(Unit) {
-        // Online: fetch today's ayat and cache it. Offline: old loaded ayat stays.
-        thread {
+        if (!store.ayatIsToday()) {
             try {
                 val (ref, name) = AYAT_REFS[today.dayOfYear % AYAT_REFS.size]
-                val json = URL(
-                    "https://api.alquran.cloud/v1/ayah/$ref/editions/quran-uthmani,en.asad,bn.bengali"
-                ).readText()
-                val texts = Regex("\"text\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)\"")
-                    .findAll(json).map { unescapeJson(it.groupValues[1]) }.toList()
-                if (texts.size >= 3) {
-                    val parts = listOf(texts[0], texts[1], texts[2], name)
+                val json = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    val conn = URL(
+                        "https://api.alquran.cloud/v1/ayah/$ref/editions/quran-uthmani,en.asad,bn.bengali"
+                    ).openConnection() as HttpURLConnection
+                    conn.connectTimeout = 8000; conn.readTimeout = 8000
+                    conn.inputStream.bufferedReader().use { it.readText() }
+                }
+                val data = JSONObject(json).getJSONArray("data")
+                val byEdition = mutableMapOf<String, String>()
+                for (i in 0 until data.length()) {
+                    val item = data.getJSONObject(i)
+                    byEdition[item.getJSONObject("edition").getString("identifier")] = item.getString("text")
+                }
+                val ar = byEdition["quran-uthmani"]; val en = byEdition["en.asad"]; val bn = byEdition["bn.bengali"]
+                if (ar != null && en != null && bn != null) {
+                    val parts = listOf(ar, en, bn, name)
                     store.saveAyat(parts)
                     ayat = parts
                 }
@@ -625,10 +673,10 @@ fun CalendarScreen(store: Store) {
         Spacer(Modifier.height(14.dp))
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
-                Text(month.format(DateTimeFormatter.ofPattern("MMMM yyyy")), color = Muted, fontSize = 12.sp)
+                Text(month.format(DateTimeFormatter.ofPattern("MMMM yyyy", Locale.ENGLISH)), color = Muted, fontSize = 12.sp)
                 Text("Calendar", color = TextMain, fontSize = 23.sp, fontWeight = FontWeight.Bold)
             }
-            MonthNavButton("‹") { month = month.minusMonths(1) }
+            MonthNavButton("‹") { val minMonth = YearMonth.from(LocalDate.ofEpochDay(store.trackingStart() / 86400000L)); if (month > minMonth) month = month.minusMonths(1) }
             Spacer(Modifier.width(6.dp))
             MonthNavButton("›") { if (month < YearMonth.now()) month = month.plusMonths(1) }
         }
@@ -660,11 +708,11 @@ fun CalendarScreen(store: Store) {
                         val date = month.atDay(d)
                         val count = remember(refresh, date) { store.countOn(date) }
                         val bg = when {
-                            date.isAfter(today) -> Color(0xFF142A21)
+                            date.isAfter(today) -> Track
                             count == 5 -> Green
                             count > 0 -> Gold
                             date == today -> Card
-                            else -> Color(0xFF5A2E2E)
+                            else -> Danger
                         }
                         Box(
                             Modifier.size(40.dp).clip(RoundedCornerShape(12.dp)).background(bg)
@@ -680,8 +728,8 @@ fun CalendarScreen(store: Store) {
                         ) {
                             Text(
                                 "$d",
-                                color = if (!date.isAfter(today) && count > 0) Bg
-                                    else if (date.isAfter(today)) Color(0xFF5A7A6A) else TextMain,
+                                color = if (!date.isAfter(today) && count > 0) OnAccent
+                                    else if (date.isAfter(today)) Muted else TextMain,
                                 fontSize = 12.sp,
                                 fontWeight = if (date == today) FontWeight.ExtraBold else FontWeight.Normal
                             )
@@ -699,7 +747,7 @@ fun CalendarScreen(store: Store) {
         Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Card).padding(16.dp)) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    selected.format(DateTimeFormatter.ofPattern("EEEE, d MMMM")),
+                    selected.format(DateTimeFormatter.ofPattern("EEEE, d MMMM", Locale.ENGLISH)),
                     color = TextMain, fontSize = 14.sp, fontWeight = FontWeight.Bold,
                     modifier = Modifier.weight(1f)
                 )
@@ -714,15 +762,15 @@ fun CalendarScreen(store: Store) {
                         Modifier.weight(1f).clip(RoundedCornerShape(10.dp))
                             .background(if (done) Green else Bg)
                             .then(if (!done && !lockedDay) Modifier.border(1.dp, Gold, RoundedCornerShape(10.dp)) else Modifier)
-                            .clickable(enabled = done || !lockedDay) {
+                            .clickable(enabled = !lockedDay && !LocalDateTime.now().isBefore(LocalDateTime.of(selected, selTimes[i]))) {
                                 store.setDone(selected, w.key, !done); refresh++
                             }
                             .padding(vertical = 8.dp),
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
-                        if (done) Text("✓", color = Bg, fontSize = 13.sp, fontWeight = FontWeight.ExtraBold)
+                        if (done) Text("✓", color = OnAccent, fontSize = 13.sp, fontWeight = FontWeight.ExtraBold)
                         else WaqtIcon(w.key, Modifier.size(16.dp))
-                        Text(w.name, color = if (done) Bg else Muted, fontSize = 10.sp)
+                        Text(w.name, color = if (done) OnAccent else Muted, fontSize = 10.sp)
                     }
                 }
             }
@@ -734,20 +782,20 @@ fun CalendarScreen(store: Store) {
         Column(
             Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp))
                 .background(androidx.compose.ui.graphics.Brush.linearGradient(
-                    listOf(Color(0xFF1D3A6E), Color(0xFF123528))))
+                    listOf(AyatStart, AyatEnd)))
                 .border(1.dp, Gold.copy(alpha = 0.3f), RoundedCornerShape(18.dp))
                 .padding(20.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             Text("✦ AYAT OF THE DAY ✦", color = Gold, fontSize = 10.sp, fontWeight = FontWeight.Bold)
             Spacer(Modifier.height(10.dp))
-            Text(ayat[0], color = TextMain, fontSize = 22.sp, lineHeight = 40.sp)
+            Text(ayat[0], color = AyatText, fontSize = 22.sp, lineHeight = 40.sp)
             Spacer(Modifier.height(8.dp))
             Box(Modifier.width(44.dp).height(2.dp).clip(RoundedCornerShape(2.dp)).background(Gold))
             Spacer(Modifier.height(10.dp))
-            Text("\"" + ayat[1] + "\"", color = Color(0xFFD8ECDF), fontSize = 12.sp, lineHeight = 19.sp)
+            Text("\"" + ayat[1] + "\"", color = AyatText.copy(alpha = 0.85f), fontSize = 12.sp, lineHeight = 19.sp)
             Spacer(Modifier.height(4.dp))
-            Text("\"" + ayat[2] + "\"", color = TextMain, fontSize = 13.sp, lineHeight = 21.sp)
+            Text("\"" + ayat[2] + "\"", color = AyatText, fontSize = 13.sp, lineHeight = 21.sp)
             Spacer(Modifier.height(12.dp))
             Box(
                 Modifier.clip(RoundedCornerShape(999.dp)).background(Gold.copy(alpha = 0.16f))
@@ -783,7 +831,7 @@ fun QazaScreen(store: Store) {
             }
             MonthNavButton("‹") { month = month.minusMonths(1) }
             Spacer(Modifier.width(6.dp))
-            Text(month.format(DateTimeFormatter.ofPattern("MMM yyyy")), color = TextMain,
+            Text(month.format(DateTimeFormatter.ofPattern("MMM yyyy", Locale.ENGLISH)), color = TextMain,
                 fontSize = 13.sp, fontWeight = FontWeight.Bold)
             Spacer(Modifier.width(6.dp))
             MonthNavButton("›") { if (month < YearMonth.now()) month = month.plusMonths(1) }
@@ -821,7 +869,7 @@ fun QazaScreen(store: Store) {
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 Text("Alhamdulillah", color = Gold, fontSize = 15.sp, fontWeight = FontWeight.Bold)
-                Text("No missed prayers this month.", color = Muted, fontSize = 12.sp)
+                Text(if (month.atEndOfMonth().isBefore(LocalDate.ofEpochDay(store.trackingStart() / 86400000L))) "Tracking had not started yet." else "No missed prayers this month.", color = Muted, fontSize = 12.sp)
             }
         }
         missedList.forEach { m ->
@@ -836,7 +884,7 @@ fun QazaScreen(store: Store) {
                 Column(Modifier.weight(1f)) {
                     Text(m.waqt.name, color = TextMain, fontSize = 13.sp, fontWeight = FontWeight.Bold)
                     Text(
-                        m.date.format(DateTimeFormatter.ofPattern("EEE d MMM")) + " · " + formatTime(m.start),
+                        m.date.format(DateTimeFormatter.ofPattern("EEE d MMM", Locale.ENGLISH)) + " · " + formatTime(m.start),
                         color = Muted, fontSize = 11.sp
                     )
                 }
@@ -849,7 +897,7 @@ fun QazaScreen(store: Store) {
                 ) {
                     Text(
                         if (madeUp) "✓ made up" else "pending",
-                        color = if (madeUp) Bg else Gold,
+                        color = if (madeUp) OnAccent else Gold,
                         fontSize = 11.sp, fontWeight = FontWeight.Bold
                     )
                 }
@@ -861,27 +909,27 @@ fun QazaScreen(store: Store) {
         Column(
             Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp))
                 .background(androidx.compose.ui.graphics.Brush.linearGradient(
-                    listOf(Card, Color(0xFF10281E))))
+                    listOf(Card, Highlight)))
                 .border(1.dp, Gold.copy(alpha = 0.35f), RoundedCornerShape(18.dp))
                 .padding(20.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             Text("MONTHLY REPORT", color = Gold, fontSize = 10.sp, fontWeight = FontWeight.Bold)
             Spacer(Modifier.height(5.dp))
-            Text(month.format(DateTimeFormatter.ofPattern("MMMM yyyy")),
+            Text(month.format(DateTimeFormatter.ofPattern("MMMM yyyy", Locale.ENGLISH)),
                 color = TextMain, fontSize = 19.sp, fontWeight = FontWeight.ExtraBold)
             Spacer(Modifier.height(12.dp))
             Text("${stats.percent}%", color = Green, fontSize = 38.sp, fontWeight = FontWeight.ExtraBold)
-            Text("prayers on time", color = Muted, fontSize = 11.sp)
+            Text("prayers completed", color = Muted, fontSize = 11.sp)
             Spacer(Modifier.height(14.dp))
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(7.dp)) {
                 StatCard("${stats.done}", "prayed", Green, Modifier.weight(1f))
                 StatCard("${stats.missed}", "missed", Gold, Modifier.weight(1f))
                 StatCard("${stats.madeUp}", "made up", TextMain, Modifier.weight(1f))
-                StatCard("${store.streak()}", "best streak", TextMain, Modifier.weight(1f))
+                StatCard("${store.bestStreak()}", "best streak", TextMain, Modifier.weight(1f))
             }
             Spacer(Modifier.height(14.dp))
-            val best = WAQTS.minByOrNull { w -> missedList.count { it.waqt.key == w.key } }
+            val best = if (stats.done + stats.missed == 0) null else WAQTS.minByOrNull { w -> missedList.count { it.waqt.key == w.key } }
             Column(Modifier.fillMaxWidth()) {
                 if (best != null) Text(
                     "✓  Best waqt: ${best.name}" +
@@ -893,7 +941,8 @@ fun QazaScreen(store: Store) {
                     color = TextMain, fontSize = 12.sp, lineHeight = 22.sp
                 )
                 Text(
-                    "↑  Last month ${prevStats.percent}% → this month ${stats.percent}%",
+                    (if (stats.percent >= prevStats.percent) "↑" else "↓") +
+                        "  Last month ${prevStats.percent}% → this month ${stats.percent}%",
                     color = TextMain, fontSize = 12.sp, lineHeight = 22.sp
                 )
             }
@@ -973,7 +1022,7 @@ fun SettingToggle(title: String, subtitle: String, checked: Boolean, onChange: (
         Switch(
             checked = checked, onCheckedChange = onChange,
             colors = SwitchDefaults.colors(
-                checkedThumbColor = Color.White, checkedTrackColor = Green,
+                checkedThumbColor = OnAccent, checkedTrackColor = Green,
                 uncheckedThumbColor = Muted, uncheckedTrackColor = Card
             )
         )
@@ -1051,6 +1100,21 @@ fun SettingsScreen(store: Store) {
 
         Spacer(Modifier.height(8.dp))
         Text("NOTIFICATIONS", color = Green, fontSize = 10.sp, fontWeight = FontWeight.ExtraBold)
+        if (!androidx.core.app.NotificationManagerCompat.from(context).areNotificationsEnabled()) {
+            Spacer(Modifier.height(6.dp))
+            Text(
+                "Notifications are off in phone settings — tap to open",
+                color = Gold, fontSize = 12.sp,
+                modifier = Modifier.clickable {
+                    try {
+                        context.startActivity(
+                            android.content.Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                                .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, context.packageName)
+                        )
+                    } catch (e: Exception) {}
+                }.padding(vertical = 4.dp)
+            )
+        }
         Spacer(Modifier.height(8.dp))
         Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Card).padding(horizontal = 15.dp)) {
             SettingToggle("Prayer notifications", "Popup at waqt time with Done / Skip",
@@ -1068,10 +1132,10 @@ fun SettingsScreen(store: Store) {
             Row(Modifier.fillMaxWidth().padding(vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
                     Text("Location", color = TextMain, fontSize = 13.sp)
-                    Text(String.format("%.3f, %.3f · auto", lat, lng), color = Muted, fontSize = 11.sp)
+                    Text(String.format(Locale.US, "%.3f, %.3f", lat, lng) + if (store.hasLocation()) " · auto" else " · default", color = Muted, fontSize = 11.sp)
                 }
                 Text("Update", color = Green, fontSize = 12.sp, fontWeight = FontWeight.Bold,
-                    modifier = Modifier.clickable { updateLocation(context); refresh++ }
+                    modifier = Modifier.clickable { updateLocation(context, force = true); refresh++ }
                         .padding(6.dp))
             }
             Box(Modifier.fillMaxWidth().height(1.dp).background(Muted.copy(alpha = 0.2f)))
@@ -1120,7 +1184,7 @@ fun SettingsScreen(store: Store) {
         Spacer(Modifier.height(8.dp))
         Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Card).padding(horizontal = 15.dp)) {
             SettingToggle("Weather in header", "Live sky when online",
-                store.weatherOn) { store.weatherOn = it; refresh++ }
+                store.weatherOn) { store.setWeatherOn(it); changed() }
             Box(Modifier.fillMaxWidth().height(1.dp).background(Muted.copy(alpha = 0.2f)))
             SettingToggle("Monthly report notification", "On the 1st of every month",
                 store.reportNotification) { store.reportNotification = it; changed() }
@@ -1135,9 +1199,9 @@ fun SettingsScreen(store: Store) {
 fun SkyBackground(weather: Weather?, times: List<LocalTime>) {
     val now = LocalTime.now()
     val hourFloat = now.hour + now.minute / 60f
-    val sunrise = times[0].hour + times[0].minute / 60f - 1.2f
+    val sunrise = times[0].hour + times[0].minute / 60f + 1.2f
     val sunset = times[3].hour + times[3].minute / 60f
-    val rainy = weather != null && weather.code in 51..67 || weather != null && weather.code in 80..82
+    val rainy = weather != null && (weather.code in 51..67 || weather.code in 80..82 || weather.code in 95..99)
     val cloudy = (weather?.cloud ?: 0) > 45
     val (top, bottom) = when {
         rainy -> Color(0xFF33414E) to Color(0xFF5A6B78)
@@ -1282,10 +1346,16 @@ fun WaqtIcon(key: String, modifier: Modifier = Modifier) {
                 drawCircle(color, radius = size.width * 0.24f, center = Offset(cx, cy))
             }
             else -> {
-                drawCircle(Color(0xFFF4F1DE), radius = size.width * 0.34f,
-                    center = Offset(cx - size.width * 0.06f, size.height * 0.5f))
-                drawCircle(Card, radius = size.width * 0.30f,
-                    center = Offset(cx + size.width * 0.10f, size.height * 0.38f))
+                val path = androidx.compose.ui.graphics.Path().apply {
+                    addOval(androidx.compose.ui.geometry.Rect(
+                        cx - size.width * 0.40f, size.height * 0.16f,
+                        cx + size.width * 0.28f, size.height * 0.84f))
+                    addOval(androidx.compose.ui.geometry.Rect(
+                        cx - size.width * 0.20f, size.height * 0.08f,
+                        cx + size.width * 0.40f, size.height * 0.68f))
+                    fillType = androidx.compose.ui.graphics.PathFillType.EvenOdd
+                }
+                drawPath(path, Color(0xFFF4F1DE))
                 drawCircle(gold, radius = 2.2.dp.toPx(),
                     center = Offset(size.width * 0.80f, size.height * 0.24f))
             }
