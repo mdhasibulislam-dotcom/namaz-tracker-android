@@ -115,7 +115,7 @@ class Store(context: Context) {
         set(v) = prefs.edit().putInt("method", v).apply()
     var weatherOn: Boolean by mutableStateOf(prefs.getBoolean("weatherOn", true))
         private set
-    fun setWeatherOn(v: Boolean) {
+    fun updateWeatherOn(v: Boolean) {
         weatherOn = v
         prefs.edit().putBoolean("weatherOn", v).apply()
     }
@@ -1184,7 +1184,7 @@ fun SettingsScreen(store: Store) {
         Spacer(Modifier.height(8.dp))
         Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Card).padding(horizontal = 15.dp)) {
             SettingToggle("Weather in header", "Live sky when online",
-                store.weatherOn) { store.setWeatherOn(it); changed() }
+                store.weatherOn) { store.updateWeatherOn(it); changed() }
             Box(Modifier.fillMaxWidth().height(1.dp).background(Muted.copy(alpha = 0.2f)))
             SettingToggle("Monthly report notification", "On the 1st of every month",
                 store.reportNotification) { store.reportNotification = it; changed() }
